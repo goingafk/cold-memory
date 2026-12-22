@@ -1,0 +1,65 @@
+# Cold Memory
+
+An offline CLI pilot for version-scoped recall. Import a small local UTF-8 text source and get a short result with the source ID, version, line number and SHA-256 revision. No model, web server, MCP endpoint or outbound recall is needed. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores indexed evidence lines, not a backup of the originals.
+
+## Choose an install path
+
+| Path | Where it runs | Recommended use |
+| --- | --- | --- |
+| Native Debian CT | An existing unprivileged Proxmox CT | Dedicated homelab data volume without nested Docker |
+| Docker Compose | An existing Docker host or a Linux VM | Reproducible image and local testing |
+
+### Native Proxmox CT
+
+1. Create a **new unprivileged Debian CT**. Add a dedicated, Proxmox-managed storage mount at **`/srv/cold-memory`**. Size it after inspecting the backing pool. For an upper bound of 200 decimal GB, 186 GiB is just below the limit if the storage UI only takes whole GiB. Verify the actual allocation and free bytes; the installer does not allocate, resize or set a quota. A shared/thin pool also needs its own headroom.
+2. Bring a **reviewed Git checkout or source archive** into the guest. For a private GitHub repo, use your existing authenticated client or transfer the source; no GitHub credentials are needed inside the guest. Then, **inside the CT**, in the source directory:
+
+```bash
+bash scripts/install-ct.sh
+```
+
+If Python is absent, re-run with `--install-deps` to get Debian's Python from its package repositories. The script refuses to run on the Proxmox host or without the dedicated mount. It installs the CLI in `/usr/local`, creates a local service account, and does not start a daemon or listener. Run these demo commands as guest root from a checkout readable by the service account (for example `/opt/cold-memory-src`, not under `/root`):
+
+```bash
+cold-memory import --source workspace --version 1 "$PWD/demo/workspace-v1.txt"
+cold-memory import --source workspace --version 2 "$PWD/demo/workspace-v2.txt"
+cold-memory recall --version 2 'blue flag'
+cold-memory recall --version 1 'blue flag'
+```
+
+The first recall returns v2, line 2; the second returns `insufficient_evidence`. Catalog state lives in `/srv/cold-memory/store`. Re-run the installer from a reviewed revision to replace the CLI without replacing the catalog. Keep an off-volume copy of your original inputs and make a consistent copy of the catalog while imports are stopped. A mount is not a backup.
+
+### Docker Compose
+
+From the checkout, for a disposable local demo on a non-root Docker account:
+
+```bash
+export COLD_MEMORY_DATA_DIR="$(mktemp -d)"
+export COLD_MEMORY_UID="$(id -u)" COLD_MEMORY_GID="$(id -g)"
+docker compose build
+docker compose run --rm -T cold-memory import --source workspace --version 1 /input/workspace-v1.txt
+docker compose run --rm -T cold-memory import --source workspace --version 2 /input/workspace-v2.txt
+docker compose run --rm -T cold-memory recall --version 2 'blue flag'
+```
+
+For a persistent setup, point `COLD_MEMORY_DATA_DIR` to a pre-created **subdirectory on** the intended mount or quota-controlled dataset. The directory should exist only when that volume is mounted. The container user must be able to write that directory; the default UID/GID is `10001:10001`. Set `COLD_MEMORY_IMPORT_DIR` to a readable directory of approved sources if you want to use anything other than `demo/`. Both mounts must already exist and the import mount is read-only. The image build may pull a base image; runtime networking is disabled and no ports are published. The 200 GB limit, if wanted, belongs to the backing storage, not Compose.
+
+## Installer pattern
+
+The Proxmox Community Scripts entry points for Caddy and Docker set guest defaults and hand container creation to a shared builder; the Caddy application setup runs separately inside the guest.[1][2][3] Cold Memory follows that separation: guest creation and storage are owned by Proxmox; a reviewed, rerunnable script owns only the app install. Proxmox documents storage-backed volumes separately from bind mounts and notes that `vzdump` does not back up the contents of bind mounts.[4] This repo does not execute Community Scripts at install time, pull a mutable installer into a root shell, or choose a pool on the operator's behalf. A host-side CT creation wrapper can be added after a real CT and storage pool have been verified.
+
+## Verification
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 tests/deploy_smoke.py
+```
+
+The smoke suite builds the Docker image, tests persistence across new containers, and runs the native installer twice in a disposable Debian-based Docker guest with an explicit mount. It separately checks `--install-deps` on a fresh Debian 13 image; that check needs access to the Debian package repositories. A real Proxmox CT boot, mount lifetime, backup and quota enforcement still need their own acceptance pass.
+
+## Sources
+
+[1] https://github.com/community-scripts/ProxmoxVE/blob/main/ct/caddy.sh — Community Scripts: Caddy host entry point
+[2] https://github.com/community-scripts/ProxmoxVE/blob/main/install/caddy-install.sh — Community Scripts: Caddy in-guest installer
+[3] https://github.com/community-scripts/ProxmoxVE/blob/main/ct/docker.sh — Community Scripts: Docker host entry point
+[4] https://pve.proxmox.com/pve-docs/chapter-pct.html — Proxmox Container Toolkit

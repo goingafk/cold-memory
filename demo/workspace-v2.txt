@@ -1,0 +1,3 @@
+Example Workspace Guide — v2 (synthetic pilot fixture)
+Use the new blue zone flag.
+Keep a local text copy of the workspace settings.

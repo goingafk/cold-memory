@@ -1,0 +1,3 @@
+Example Workspace Guide — v1 (synthetic pilot fixture)
+Use the legacy amber zone flag.
+Keep a paper copy of the workspace settings.

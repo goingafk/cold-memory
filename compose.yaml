@@ -1,0 +1,21 @@
+services:
+  cold-memory:
+    build: .
+    image: cold-memory:pilot
+    user: "${COLD_MEMORY_UID:-10001}:${COLD_MEMORY_GID:-10001}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - type: bind
+        source: "${COLD_MEMORY_DATA_DIR:?point to a pre-created directory on the intended volume}"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${COLD_MEMORY_IMPORT_DIR:-./demo}"
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false

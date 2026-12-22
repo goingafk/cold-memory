@@ -1,0 +1,9 @@
+# Local runtime state
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.sqlite3*
+/data/
+/dist/

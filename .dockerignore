@@ -1,0 +1,5 @@
+# Image-only build context; never include local user data or git history.
+**
+!cold_memory.py
+!demo/
+!demo/*.txt
