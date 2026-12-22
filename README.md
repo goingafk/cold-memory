@@ -57,6 +57,10 @@ python3 tests/deploy_smoke.py
 
 The smoke suite builds the Docker image, tests persistence across new containers, and runs the native installer twice in a disposable Debian-based Docker guest with an explicit mount. It separately checks `--install-deps` on a fresh Debian 13 image; that check needs access to the Debian package repositories. A real Proxmox CT boot, mount lifetime, backup and quota enforcement still need their own acceptance pass.
 
+## Licence
+
+Copyright 2026 Arham Shikdar. Cold Memory is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies and external source material retain their own licence terms.
+
 ## Sources
 
 [1] https://github.com/community-scripts/ProxmoxVE/blob/main/ct/caddy.sh — Community Scripts: Caddy host entry point
