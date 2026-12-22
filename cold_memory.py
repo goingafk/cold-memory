@@ -18,6 +18,26 @@ MAX_REQUEST_BYTES = 4096
 SCHEMA = """CREATE VIRTUAL TABLE IF NOT EXISTS evidence USING fts5(
     source UNINDEXED, version UNINDEXED, revision UNINDEXED, line UNINDEXED, text
 )"""
+API_DIRECTIVE = re.compile(r"^\.\. (?:py:)?(?:function|method|classmethod|staticmethod):: +([\w.]+)\(")
+QUERY_SYMBOL = re.compile(r"\s*([\w]+(?:\.[\w]+)*)")
+GLOB_FORMS = {"glob": "glob", "globbing": "glob", "rglob": "rglob", "rglobbing": "rglob"}
+GLOB_FILLER = {"how", "do", "i", "can", "to", "when", "a", "the", "files", "file"}
+CASE_ALIAS = re.compile(r"\b(?:ignor(?:e|ing) case|case insensitiv(?:e|ely))\b")
+# Compute the cross-version declarations once. A correlated subquery over the
+# virtual FTS table can re-scan all matching versions for every candidate row.
+RECALL_SQL = """
+    WITH declarations AS MATERIALIZED (
+        SELECT rowid, source FROM evidence
+        WHERE evidence MATCH :match AND text GLOB '.. *' AND declares_symbol(text, :symbol)
+    )
+    SELECT evidence.source, version, revision, line, text FROM evidence
+    LEFT JOIN declarations AS api ON api.rowid = evidence.rowid
+    WHERE evidence MATCH :match AND version = :version
+      AND (api.rowid IS NOT NULL OR (:prose AND evidence.source NOT IN (
+          SELECT source FROM declarations WHERE source IS NOT NULL
+      )))
+    ORDER BY (api.rowid IS NOT NULL) DESC, rank, evidence.source, line LIMIT 3
+"""
 
 
 def import_source(db_path, source, version, path):
@@ -42,23 +62,48 @@ def import_source(db_path, source, version, path):
     return {"status": "imported", "revision": revision, "lines": len(lines)}
 
 
+def declares_symbol(text, symbol):
+    match = API_DIRECTIVE.match(text)
+    return bool(match and match[1].rsplit(".", 1)[-1].lower() == symbol)
+
+
+def recall_rows(db, version, terms, symbol, *, prose=True):
+    # Quote literal tokens so punctuation cannot change MATCH syntax.
+    match = " AND ".join(f'"{term}"' for term in terms)
+    return db.execute(RECALL_SQL, {"match": match, "version": version, "symbol": symbol,
+                                  "prose": prose}).fetchall()
+
+
+def glob_case_alias(terms):
+    words = [word.lower() for word in terms]
+    globs = {GLOB_FORMS[word] for word in words if word in GLOB_FORMS}
+    phrase = " ".join(words)
+    if len(globs) != 1 or not CASE_ALIAS.search(phrase):
+        return None
+    symbol, = globs
+    expanded = ["path" if word == "paths" else GLOB_FORMS.get(word, word)
+                for word in CASE_ALIAS.sub("case sensitive", phrase).split() if word not in GLOB_FILLER]
+    return symbol, list(dict.fromkeys(expanded))
+
+
 def recall(db_path, version, query):
     if len(query) > MAX_QUERY_CHARS:
         raise ValueError("query exceeds 250 characters")
     terms = re.findall(r"[^\W_]+", query)
     if not terms or len(terms) > 16:
         raise ValueError("query needs 1–16 words")
-    # Quote literal terms so operators and punctuation cannot alter MATCH syntax.
-    match = " AND ".join(f'"{term}"' for term in terms)
+    initial = QUERY_SYMBOL.match(query)
+    symbol = initial[1].rsplit(".", 1)[-1].lower() if initial else ""
     rows = []
     if db_path.exists():
         with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute(
-                """SELECT source, version, revision, line, text FROM evidence
-                   WHERE evidence MATCH ? AND version = ? ORDER BY rank, source, line LIMIT 3""",
-                (match, version),
-            ).fetchall()
+            db.create_function("declares_symbol", 2, declares_symbol, deterministic=True)
+            rows = recall_rows(db, version, terms, symbol)
+            alias = glob_case_alias(terms) if not rows else None
+            if alias:
+                symbol, expanded = alias
+                rows = recall_rows(db, version, expanded, symbol, prose=False)
     return {"status": "ok" if rows else "insufficient_evidence",
             "matches": [dict(row) for row in rows]}
 

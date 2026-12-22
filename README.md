@@ -48,6 +48,8 @@ For a persistent setup, point `COLD_MEMORY_DATA_DIR` to a pre-created **subdirec
 
 The Proxmox Community Scripts entry points for Caddy and Docker set guest defaults and hand container creation to a shared builder; the Caddy application setup runs separately inside the guest.[1][2][3] Cold Memory follows that separation: guest creation and storage are owned by Proxmox; a reviewed, rerunnable script owns only the app install. Proxmox documents storage-backed volumes separately from bind mounts and notes that `vzdump` does not back up the contents of bind mounts.[4] This repo does not execute Community Scripts at install time, pull a mutable installer into a root shell, or choose a pool on the operator's behalf. A host-side CT creation wrapper can be added after a real CT and storage pool have been verified.
 
+Reference searches that start with an exact API name can prefer top-level reStructuredText declarations (`.. function::`, `.. method::`, and related Python directives) over recipe text. Import a versioned document under the same source ID across versions so the lookup can distinguish a missing declaration from an example. The narrow plain-language fallback for case-insensitive globbing can find the documented `case_sensitive` parameter; this is not general semantic search. Every hit still returns the literal line from the requested version.
+
 ## Local worker (optional)
 
 Use `serve-stdio` when a local client wants to run many lookups without starting Python each time. It opens no network listener. In the checkout, point `COLD_MEMORY_DATA_DIR` at an existing writable directory for the demo import:
@@ -64,6 +66,8 @@ Each input is a UTF-8 JSON object with exactly two string fields, `version` and 
 For a native CT install, the equivalent command is `cold-memory serve-stdio`. For Compose, pipe the same requests into `docker compose run --rm -T cold-memory serve-stdio` with your existing mounts. Restart the worker if you replace the data mount.
 
 ## Verification
+
+A native run requires Python with SQLite 3.35 or newer and FTS5 enabled. The Docker and Debian installer smoke tests exercise the supported runtime paths.
 
 ```bash
 python3 -m unittest discover -s tests -v

@@ -1,6 +1,8 @@
+import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -79,6 +81,57 @@ class RecallTest(unittest.TestCase):
         run = self.run_cli("recall", "--version", "1", "amber", success=False)
         self.assertIn("existing data directory", run.stderr)
         self.assertFalse((self.data / "missing").exists())
+
+    def test_versioned_api_lookup_does_not_treat_recipe_as_a_declaration(self):
+        self.add("1", "Recipes\n   def chunks(iterable, n):\n", source="iterators")
+        receipt = self.add("2", "APIs\n.. function:: chunks(iterable, n)\n", source="iterators")
+        self.assertEqual(self.recall("1", "chunks iterable"),
+                         {"status": "insufficient_evidence", "matches": []})
+        match, = self.recall("2", "chunks iterable")["matches"]
+        self.assertEqual(match, {"source": "iterators", "version": "2", "line": 2,
+                                 "text": ".. function:: chunks(iterable, n)",
+                                 "revision": receipt["revision"]})
+        self.add("1", "chunks iterable example\n", source="notes")
+        self.assertEqual([m["source"] for m in self.recall("1", "chunks iterable")["matches"]], ["notes"])
+
+    def test_plain_english_case_insensitive_glob_finds_the_versioned_parameter(self):
+        self.add("1", ".. method:: Path.glob(pattern)\n", source="paths")
+        doc = ".. method:: Path.glob(pattern, *, case_sensitive=None)\n"
+        receipt = self.add("2", doc, source="paths")
+        for question in ("how do I ignore case when globbing paths", "case-insensitive globbing"):
+            with self.subTest(question=question):
+                result = self.recall("2", question)
+                self.assertEqual(result["status"], "ok", result)
+                hit, = result["matches"]
+                self.assertEqual((hit["line"], hit["text"], hit["revision"]),
+                                 (1, doc.rstrip("\n"), receipt["revision"]))
+                self.assertEqual(self.recall("1", question)["status"], "insufficient_evidence")
+        self.assertEqual(self.recall("2", "case-insensitive sorting")["status"], "insufficient_evidence")
+        self.assertEqual(self.recall("2", "ignore case when globbing files by timezone")["status"],
+                         "insufficient_evidence")
+
+    def test_common_query_checks_each_matching_declaration_candidate_at_most_once(self):
+        text = "the file has common text\n" * 500 + ".. note:: the file is an example\n" * 100
+        for version in ("1", "2", "3"):
+            self.add(version, text, source="manual")
+        spec = importlib.util.spec_from_file_location("cold_memory_probe", ROOT / "cold_memory.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        checks = 0
+
+        def count_check(text, symbol):
+            nonlocal checks
+            checks += 1
+            return cli.declares_symbol(text, symbol)
+
+        with sqlite3.connect(self.data / "catalog.sqlite3") as db:
+            self.addCleanup(db.close)
+            db.create_function("declares_symbol", 2, count_check, deterministic=True)
+            rows = cli.recall_rows(db, "1", ["the", "file"], "the")
+        self.assertEqual(len(rows), 3)
+        # At most 300 directive candidates across all versions. Non-directive
+        # prose must not run the Python predicate or re-scan for each result.
+        self.assertLessEqual(checks, 300)
 
     def test_query_punctuation_is_not_executed_as_fts_operators(self):
         self.add("1", "amber flag\nblue flag\n")
