@@ -13,8 +13,8 @@ BASE = next(line.split()[1] for line in (ROOT / "Dockerfile").read_text().splitl
             if line.startswith("FROM "))
 
 
-def checked(*argv, env=None, error=None):
-    cmd = subprocess.run(argv, cwd=ROOT, env=env, text=True, capture_output=True, timeout=180)
+def checked(*argv, env=None, error=None, data=None):
+    cmd = subprocess.run(argv, cwd=ROOT, env=env, text=True, input=data, capture_output=True, timeout=180)
     if error is not None:
         if cmd.returncode == 0 or error not in cmd.stderr:
             raise AssertionError(f"expected rejection ({error}): {argv}\n{cmd.stderr}\n{cmd.stdout}")
@@ -55,11 +55,16 @@ def docker_smoke():
                                     "/input/workspace-v2.txt", env=env))
         verify_hit(receipt, json.loads(invoke("recall", "--version", "2", "blue flag", env=env)))
         assert json.loads(invoke("recall", "--version", "1", "blue flag", env=env))["status"] == "insufficient_evidence"
+        requests = '{"version":"2","query":"blue flag"}\nnot json\n{"version":"1","query":"blue flag"}\n'
+        hit, error, miss = map(json.loads, invoke("serve-stdio", env=env, data=requests).splitlines())
+        verify_hit(receipt, hit)
+        assert error == {"status": "error", "code": "invalid_request"}
+        assert miss == {"status": "insufficient_evidence", "matches": []}
         missing = str(Path(temp) / "absent")
         invoke("recall", "--version", "2", "blue flag", error="bind source path does not exist",
                env={**env, "COLD_MEMORY_DATA_DIR": missing})
         assert not Path(missing).exists()
-    print("PASS: Docker Compose build, persistent offline recall across containers, and missing-path rejection")
+    print("PASS: Docker Compose build, offline CLI and worker recall across containers, and missing-path rejection")
 
 
 def guest_smoke():

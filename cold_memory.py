@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 
 MAX_SOURCE_BYTES = 1024 * 1024
 MAX_LINE_CHARS = 1000
 MAX_QUERY_CHARS = 250
+MAX_REQUEST_BYTES = 4096
 SCHEMA = """CREATE VIRTUAL TABLE IF NOT EXISTS evidence USING fts5(
     source UNINDEXED, version UNINDEXED, revision UNINDEXED, line UNINDEXED, text
 )"""
@@ -61,6 +63,49 @@ def recall(db_path, version, query):
             "matches": [dict(row) for row in rows]}
 
 
+def validate_version(version):
+    if not isinstance(version, str) or not version.strip() or len(version) > 120:
+        raise ValueError("version needs 1–120 characters")
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate request fields")
+    return obj
+
+
+def serve_stdio(db_path):
+    """Serve bounded UTF-8 JSON lines in order; no listener and no writes."""
+    stream = sys.stdin.buffer
+    while frame := stream.readline(MAX_REQUEST_BYTES + 1):
+        if len(frame) > MAX_REQUEST_BYTES and not frame.endswith(b"\n"):
+            # Drain this line in bounded chunks so its tail isn't a new request.
+            while frame and not frame.endswith(b"\n"):
+                frame = stream.readline(MAX_REQUEST_BYTES + 1)
+            response = {"status": "error", "code": "request_too_large"}
+        else:
+            try:
+                request = json.loads(frame.decode("utf-8"), object_pairs_hook=unique_object)
+                if not isinstance(request, dict) or request.keys() != {"version", "query"}:
+                    raise ValueError("expected version and query")
+                version, query = request["version"], request["query"]
+                validate_version(version)
+                if not isinstance(query, str):
+                    raise ValueError("query must be text")
+                # Reject escaped lone surrogates admitted by the JSON decoder.
+                version.encode("utf-8")
+                query.encode("utf-8")
+                if not db_path.parent.is_dir():
+                    raise OSError("data directory disappeared")
+                response = recall(db_path, version, query)
+            except (ValueError, RecursionError):
+                response = {"status": "error", "code": "invalid_request"}
+            except (OSError, sqlite3.Error):
+                response = {"status": "error", "code": "recall_failed"}
+        print(json.dumps(response), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -71,14 +116,17 @@ def main():
     search = commands.add_parser("recall", help="return cited literal evidence, not a generated answer")
     search.add_argument("--version", required=True)
     search.add_argument("query")
+    commands.add_parser("serve-stdio", help="serve read-only recall over local JSON lines")
     args = parser.parse_args()
     root = os.environ.get("COLD_MEMORY_DATA_DIR")
     try:
         if not root or not Path(root).is_dir():
             raise ValueError("COLD_MEMORY_DATA_DIR must point to an existing data directory")
-        if not args.version.strip() or len(args.version) > 120:
-            raise ValueError("version needs 1–120 characters")
-        db_path = Path(root) / "catalog.sqlite3"
+        db_path = Path(root).absolute() / "catalog.sqlite3"
+        if args.command == "serve-stdio":
+            serve_stdio(db_path)
+            return
+        validate_version(args.version)
         if args.command == "import":
             if not args.source.strip() or len(args.source) > 200:
                 raise ValueError("source needs 1–200 characters")

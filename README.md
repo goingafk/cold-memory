@@ -48,6 +48,21 @@ For a persistent setup, point `COLD_MEMORY_DATA_DIR` to a pre-created **subdirec
 
 The Proxmox Community Scripts entry points for Caddy and Docker set guest defaults and hand container creation to a shared builder; the Caddy application setup runs separately inside the guest.[1][2][3] Cold Memory follows that separation: guest creation and storage are owned by Proxmox; a reviewed, rerunnable script owns only the app install. Proxmox documents storage-backed volumes separately from bind mounts and notes that `vzdump` does not back up the contents of bind mounts.[4] This repo does not execute Community Scripts at install time, pull a mutable installer into a root shell, or choose a pool on the operator's behalf. A host-side CT creation wrapper can be added after a real CT and storage pool have been verified.
 
+## Local worker (optional)
+
+Use `serve-stdio` when a local client wants to run many lookups without starting Python each time. It opens no network listener. In the checkout, point `COLD_MEMORY_DATA_DIR` at an existing writable directory for the demo import:
+
+```bash
+export COLD_MEMORY_DATA_DIR="$(mktemp -d)"
+python3 cold_memory.py import --source workspace --version 2 demo/workspace-v2.txt
+printf '%s\n' '{"version":"2","query":"blue flag"}' '{"version":"1","query":"blue flag"}' \
+  | python3 cold_memory.py serve-stdio
+```
+
+Each input is a UTF-8 JSON object with exactly two string fields, `version` and `query`. Send one per line (up to 4,096 bytes excluding the newline). Each response is flushed immediately and arrives in order. Successful lookups use the same `status` and `matches` fields as `recall`, including `insufficient_evidence` for a miss. Errors use `{"status":"error","code":"invalid_request"}`, `request_too_large`, or `recall_failed`; malformed requests do not stop the worker. Closing stdin stops it. It does not import, generate answers, search the web, or implement per-user permissions; run it only for a trusted local client with access to that catalog.
+
+For a native CT install, the equivalent command is `cold-memory serve-stdio`. For Compose, pipe the same requests into `docker compose run --rm -T cold-memory serve-stdio` with your existing mounts. Restart the worker if you replace the data mount.
+
 ## Verification
 
 ```bash
