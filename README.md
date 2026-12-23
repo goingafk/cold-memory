@@ -6,8 +6,23 @@ An offline CLI pilot for version-scoped recall. Import a small local UTF-8 text 
 
 | Path | Where it runs | Recommended use |
 | --- | --- | --- |
+| Proxmox script | The Proxmox VE host shell | Creates the container and data volume, then installs the CLI |
 | Native Debian CT | An existing unprivileged Proxmox CT | Dedicated homelab data volume without nested Docker |
 | Docker Compose | An existing Docker host or a Linux VM | Reproducible image and local testing |
+
+### Proxmox script
+
+In the Proxmox host shell, as root (amd64 hosts):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/goingafk/cold-memory/main/scripts/proxmox-create.sh
+less proxmox-create.sh
+bash proxmox-create.sh
+```
+
+It asks for the container ID, storage pool, data size, CPU, memory and network, then shows a summary. Nothing is created until you confirm. It then downloads the Debian 13 template if needed, creates an unprivileged container with a separate data volume at `/srv/cold-memory`, installs a pinned Cold Memory commit and checks an import and recall. The data volume defaults to 8 GiB; 186 GiB is just under 200 GB. It is included in `vzdump` backups. If a step fails after creation, the container is left in place and the script prints how to remove it.
+
+`bash proxmox-create.sh --update CTID` reinstalls the CLI and keeps the catalog. `--yes` skips the questions; `--help` lists the settings. The script has been tested against fake Proxmox commands, not yet on a real Proxmox host.
 
 ### Native Proxmox CT
 
@@ -46,7 +61,7 @@ For a persistent setup, point `COLD_MEMORY_DATA_DIR` to a pre-created **subdirec
 
 ## Installer pattern
 
-The Proxmox Community Scripts entry points for Caddy and Docker set guest defaults and hand container creation to a shared builder; the Caddy application setup runs separately inside the guest.[1][2][3] Cold Memory follows that separation: guest creation and storage are owned by Proxmox; a reviewed, rerunnable script owns only the app install. Proxmox documents storage-backed volumes separately from bind mounts and notes that `vzdump` does not back up the contents of bind mounts.[4] This repo does not execute Community Scripts at install time, pull a mutable installer into a root shell, or choose a pool on the operator's behalf. A host-side CT creation wrapper can be added after a real CT and storage pool have been verified.
+The Proxmox Community Scripts entry points for Caddy and Docker set guest defaults and hand container creation to a shared builder; the Caddy application setup runs separately inside the guest.[1][2][3] Cold Memory follows that separation: guest creation and storage are owned by Proxmox; a reviewed, rerunnable script owns only the app install. Proxmox documents storage-backed volumes separately from bind mounts and notes that `vzdump` does not back up the contents of bind mounts.[4] `scripts/proxmox-create.sh` is the host side and calls Proxmox's own `pct`, `pvesm`, `pveam` and `pvesh`. It does not execute Community Scripts, it installs a pinned commit, and it asks which pool to use when there is more than one.
 
 Reference searches that start with an exact API name can prefer top-level reStructuredText declarations (`.. function::`, `.. method::`, and related Python directives) over recipe text. Import a versioned document under the same source ID across versions so the lookup can distinguish a missing declaration from an example. The narrow plain-language fallback for case-insensitive globbing can find the documented `case_sensitive` parameter; this is not general semantic search. Every hit still returns the literal line from the requested version.
 
@@ -74,7 +89,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/deploy_smoke.py
 ```
 
-The smoke suite builds the Docker image, tests persistence across new containers, and runs the native installer twice in a disposable Debian-based Docker guest with an explicit mount. It separately checks `--install-deps` on a fresh Debian 13 image; that check needs access to the Debian package repositories. A real Proxmox CT boot, mount lifetime, backup and quota enforcement still need their own acceptance pass.
+The smoke suite builds the Docker image, tests persistence across new containers, and runs the native installer twice in a disposable Debian-based Docker guest with an explicit mount. It separately checks `--install-deps` on a fresh Debian 13 image; that check needs access to the Debian package repositories. The Proxmox host script runs against fake Proxmox commands, with the real installer behind them. A real Proxmox CT boot, mount lifetime, backup and quota enforcement still need their own acceptance pass.
 
 ## Licence
 

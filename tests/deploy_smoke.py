@@ -111,7 +111,68 @@ def guest_deps_smoke():
     print("PASS: fresh Debian 13 guest installs Python from Debian and recalls evidence")
 
 
+def proxmox_smoke():
+    """Run the host script against fake Proxmox tools; the in-guest installer is the real one."""
+    def host(script, pve=True, error=None, data=None, **fake):
+        tools = "pct pvesm pvesh pveam curl dpkg sleep" + (" pveversion" if pve else "")
+        setup = (f"mkdir /fake; for t in {tools}; do ln -s /src/tests/fake_pve.sh /fake/$t; done; "
+                 "export PATH=/fake:$PATH FAKE_LOG=/tmp/log; touch $FAKE_LOG; run=/src/scripts/proxmox-create.sh; ")
+        env = [part for key, value in fake.items() for part in ("-e", f"{key}={value}")]
+        return checked("docker", "run", "--rm", "-i", "--network", "none", *env,
+                       "--mount", f"type=bind,source={ROOT},target=/src,readonly",
+                       "--tmpfs", "/srv/cold-memory:rw,nosuid,nodev,size=16m",
+                       BASE, "bash", "-ec", setup + script, error=error, data=data)
+
+    def rejected(message, args="--yes", **kwargs):
+        output = host(f"if bash $run {args} >&2; then exit 0; fi; cat $FAKE_LOG; exit 1", error=message, **kwargs)
+        for change in ("pct create", "pct push", "pct start", "pveam download"):
+            assert change not in output, output
+
+    # Answers: container ID, pool, data GiB, cores, memory, bridge, address, confirm.
+    output = host("bash $run >&2; cat $FAKE_LOG; echo ---; ls -A /srv/cold-memory/store; echo ---; "
+                  "cold-memory recall --version 2 'blue flag'", data="\ntank\n186\n\n\n\n\ny\n")
+    log, store, recall = output.split("---\n")
+    create, = [line for line in log.splitlines() if line.startswith("pct create")]
+    for expected in ("pct create 120 local:vztmpl/debian-13-standard_13.10-1_amd64.tar.zst", "--unprivileged 1",
+                     "--rootfs tank:4", "--mp0 tank:186,mp=/srv/cold-memory,backup=1",
+                     "--net0 name=eth0,bridge=vmbr0,ip=dhcp"):
+        assert expected in create, create
+    assert store == "", store
+    assert json.loads(recall)["status"] == "insufficient_evidence", recall
+    print("PASS: Proxmox script creates the container, runs the real installer and leaves the catalog empty")
+
+    rejected("cancelled", args="", data="\ntank\n\n\n\n\n\n\n")
+    rejected("cancelled", args="", data="")
+    rejected("set CM_STORAGE")
+    rejected("not an active container storage", CM_STORAGE="offline")
+    rejected("only 80 GiB free", CM_STORAGE="local-lvm", CM_DATA_GIB="77")
+    rejected("ID 100 is already in use", CM_STORAGE="tank", CM_CTID="100")
+    rejected("invalid data size", CM_STORAGE="tank", CM_DATA_GIB="8,ro=1")
+    rejected("invalid bridge", CM_STORAGE="tank", CM_BRIDGE="vmbr0,firewall=0")
+    rejected("invalid address", CM_STORAGE="tank", CM_IP="192.168.1.5")
+    rejected("invalid gateway", CM_STORAGE="tank", CM_IP="192.168.1.5/24")
+    rejected("full 40-character commit", CM_STORAGE="tank", CM_REF="main")
+    rejected("amd64", CM_STORAGE="tank", FAKE_ARCH="arm64")
+    rejected("run on the Proxmox host", pve=False)
+    rejected("Cold Memory is not installed in container 120", args="--update 120 --yes")
+    print("PASS: Proxmox script rejects bad input, missing space and a declined prompt before changing anything")
+
+    single = host("bash $run --yes >&2; grep 'pct create' $FAKE_LOG", FAKE_ONE_POOL="1",
+                  CM_IP="192.168.1.5/24", CM_GATEWAY="192.168.1.1")
+    assert "--mp0 local-lvm:8,mp=" in single and "ip=192.168.1.5/24,gw=192.168.1.1" in single, single
+    for fake in ("FAKE_NO_NET", "FAKE_INSTALL_FAIL"):
+        host("bash $run --yes", error="Container 120 was left in place", CM_STORAGE="tank", **{fake: "1"})
+    output = host("bash $run --yes >&2; "
+                  "cold-memory import --source workspace --version 2 /opt/cold-memory-src/demo/workspace-v2.txt; "
+                  ": >$FAKE_LOG; bash $run --update 120 --yes >&2; "
+                  "if grep -E 'pct (create|start)' $FAKE_LOG >&2; then exit 1; fi; "
+                  "cold-memory recall --version 2 'blue flag'", CM_STORAGE="tank")
+    verify_hit(*map(json.loads, output.splitlines()))
+    print("PASS: Proxmox script keeps a failed container for inspection, and updates without touching the catalog")
+
+
 if __name__ == "__main__":
-    suite = sys.argv[1:] or ["docker", "guest", "guest-deps"]
+    suite = sys.argv[1:] or ["docker", "guest", "guest-deps", "proxmox"]
     for name in suite:
-        {"docker": docker_smoke, "guest": guest_smoke, "guest-deps": guest_deps_smoke}[name]()
+        {"docker": docker_smoke, "guest": guest_smoke, "guest-deps": guest_deps_smoke,
+         "proxmox": proxmox_smoke}[name]()
