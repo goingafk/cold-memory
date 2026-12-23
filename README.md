@@ -1,6 +1,6 @@
 # Cold Memory
 
-An offline CLI pilot for version-scoped recall. Import a small local UTF-8 text source and get a short result with the source ID, version, line number and SHA-256 revision. No model, web server, MCP endpoint or outbound recall is needed. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores indexed evidence lines, not a backup of the originals.
+An offline CLI pilot for version-scoped recall. Import a small local UTF-8 text source and get a short result with the source ID, version, line number and SHA-256 revision. No model, web server, MCP endpoint or outbound recall is needed. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores a compressed copy of the text for citations, with line endings normalised, not a backup of the originals.
 
 ## Choose an install path
 
@@ -42,7 +42,9 @@ cold-memory recall --version 2 'blue flag'
 cold-memory recall --version 1 'blue flag'
 ```
 
-The first recall returns v2, line 2; the second returns `insufficient_evidence`. Catalog state lives in `/srv/cold-memory/store`. Re-run the installer from a reviewed revision to replace the CLI without replacing the catalog. Keep an off-volume copy of your original inputs and make a consistent copy of the catalog while imports are stopped. A mount is not a backup.
+The first recall returns v2, line 2; the second returns `insufficient_evidence`. Catalog state lives in `/srv/cold-memory/store`. Re-run the installer from a reviewed revision to replace the CLI without replacing the catalog. The installer also runs `cold-memory upgrade`, which converts a catalog written by an older version. The conversion happens in one transaction, so a failure leaves the old catalog in place, but it temporarily needs free space for a second copy. Older versions cannot read a converted catalog: take a backup first if you may need to go back. Outside the installer, run `cold-memory upgrade` yourself; the next import also does it.
+
+Keep an off-volume copy of your original inputs and make a consistent copy of the catalog while imports are stopped. A mount is not a backup.
 
 ### Docker Compose
 
@@ -58,6 +60,15 @@ docker compose run --rm -T cold-memory recall --version 2 'blue flag'
 ```
 
 For a persistent setup, point `COLD_MEMORY_DATA_DIR` to a pre-created **subdirectory on** the intended mount or quota-controlled dataset. The directory should exist only when that volume is mounted. The container user must be able to write that directory; the default UID/GID is `10001:10001`. Set `COLD_MEMORY_IMPORT_DIR` to a readable directory of approved sources if you want to use anything other than `demo/`. Both mounts must already exist and the import mount is read-only. The image build may pull a base image; runtime networking is disabled and no ports are published. The 200 GB limit, if wanted, belongs to the backing storage, not Compose.
+
+## Storage use
+
+Text is stored once per document, compressed, and the search index refers to it by document and line. Measured on a Mac with one-file imports; results depend on the text:
+
+| Text | Original | Catalog, first format | Catalog now |
+| --- | ---: | ---: | ---: |
+| 1,198 Python source files | 20.0 MB | 121.2 MB (6.0x) | 20.8 MB (1.0x) |
+| 6 Python documentation pages | 213 KB | 913 KB (4.3x) | 279 KB (1.3x) |
 
 ## Installer pattern
 

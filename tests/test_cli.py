@@ -1,3 +1,5 @@
+import argparse
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -9,6 +11,13 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_cli():
+    spec = importlib.util.spec_from_file_location("cold_memory_probe", ROOT / "cold_memory.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
 
 
 class RecallTest(unittest.TestCase):
@@ -110,28 +119,102 @@ class RecallTest(unittest.TestCase):
         self.assertEqual(self.recall("2", "ignore case when globbing files by timezone")["status"],
                          "insufficient_evidence")
 
-    def test_common_query_checks_each_matching_declaration_candidate_at_most_once(self):
-        text = "the file has common text\n" * 500 + ".. note:: the file is an example\n" * 100
-        for version in ("1", "2", "3"):
-            self.add(version, text, source="manual")
-        spec = importlib.util.spec_from_file_location("cold_memory_probe", ROOT / "cold_memory.py")
-        cli = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cli)
-        checks = 0
+    def test_common_query_work_grows_linearly_with_matches(self):
+        cli = load_cli()
 
-        def count_check(text, symbol):
-            nonlocal checks
-            checks += 1
-            return cli.declares_symbol(text, symbol)
+        def steps(lines):
+            text = "the file has common text\n" * lines + ".. function:: the(file)\n" * (lines // 5)
+            for version in ("1", "2", "3"):
+                self.add(version, text, source="manual")
+            count = 0
 
-        with sqlite3.connect(self.data / "catalog.sqlite3") as db:
-            self.addCleanup(db.close)
-            db.create_function("declares_symbol", 2, count_check, deterministic=True)
-            rows = cli.recall_rows(db, "1", ["the", "file"], "the")
-        self.assertEqual(len(rows), 3)
-        # At most 300 directive candidates across all versions. Non-directive
-        # prose must not run the Python predicate or re-scan for each result.
-        self.assertLessEqual(checks, 300)
+            def tick():
+                nonlocal count
+                count += 1
+
+            with closing(sqlite3.connect(self.data / "catalog.sqlite3")) as db:
+                db.set_progress_handler(tick, 100)
+                self.assertEqual(len(cli.recall_rows(db, "1", ["the", "file"], "the")), 3)
+            return count
+
+        small, large = steps(250), steps(1000)
+        # Four times the matches: a per-row rescan would cost about sixteen times as much.
+        self.assertLess(large, small * 6)
+
+    def test_catalog_stays_under_twice_the_size_of_the_text(self):
+        path = Path(argparse.__file__)
+        self.run_cli("import", "--source", "python/standard-library/argparse", "--version", "3", str(path))
+        size = (self.data / "catalog.sqlite3").stat().st_size
+        self.assertLess(size, 2 * path.stat().st_size)
+
+    def old_catalog(self):
+        with closing(sqlite3.connect(self.data / "catalog.sqlite3")) as db, db:
+            db.execute("CREATE VIRTUAL TABLE evidence USING fts5("
+                       "source UNINDEXED, version UNINDEXED, revision UNINDEXED, line UNINDEXED, text)")
+            db.executemany("INSERT INTO evidence VALUES (?, ?, ?, ?, ?)", [
+                ("paths", "1", "a" * 64, 3, "amber flag"),
+                ("paths", "2", "b" * 64, 2, "  blue flag "),
+                ("paths", "2", "b" * 64, 7, ".. function:: chunks(iterable, n)"),
+                ("paths", "1", "a" * 64, 9, "chunks iterable recipe"),
+            ])
+
+    def test_upgrade_keeps_citations_from_the_old_format(self):
+        self.old_catalog()
+        self.assertEqual(self.run_cli("upgrade"), {"status": "upgraded"})
+        self.assertEqual(self.recall("2", "blue flag")["matches"], [
+            {"source": "paths", "version": "2", "revision": "b" * 64, "line": 2, "text": "  blue flag "}])
+        self.assertEqual(self.recall("2", "chunks iterable")["matches"][0]["line"], 7)
+        self.assertEqual(self.recall("1", "chunks iterable")["status"], "insufficient_evidence")
+        self.assertEqual(self.run_cli("upgrade"), {"status": "current"})
+
+    def test_failed_upgrade_leaves_the_old_catalog_as_it_was(self):
+        self.old_catalog()
+        cli, calls = load_cli(), []
+        real = cli.add_document
+
+        def fail_on_second(*args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk full")
+            real(*args)
+
+        cli.add_document = fail_on_second
+        with closing(sqlite3.connect(self.data / "catalog.sqlite3")) as db:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "disk full"):
+                cli.upgrade(db)
+            self.assertEqual(cli.catalog_format(db), 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM evidence").fetchone(), (4,))
+        self.assertEqual(self.run_cli("upgrade"), {"status": "upgraded"})
+
+    def test_import_upgrades_the_old_format_first(self):
+        self.old_catalog()
+        self.add("3", "violet flag\n", source="paths")
+        self.assertEqual(self.recall("1", "amber")["matches"][0]["line"], 3)
+        self.assertEqual(self.recall("3", "violet")["status"], "ok")
+
+    def test_recall_asks_for_an_upgrade_and_does_not_write(self):
+        self.old_catalog()
+        before = (self.data / "catalog.sqlite3").read_bytes()
+        run = self.run_cli("recall", "--version", "1", "amber", success=False)
+        self.assertIn("run cold-memory upgrade", run.stderr)
+        self.assertEqual((self.data / "catalog.sqlite3").read_bytes(), before)
+
+    def test_newer_catalog_format_is_refused_unchanged(self):
+        with closing(sqlite3.connect(self.data / "catalog.sqlite3")) as db:
+            db.execute("PRAGMA user_version = 99")
+        for args in (("upgrade",), ("recall", "--version", "1", "amber")):
+            self.assertIn("newer", self.run_cli(*args, success=False).stderr)
+
+    def test_upgrade_without_a_catalog_does_not_create_one(self):
+        self.assertEqual(self.run_cli("upgrade"), {"status": "current"})
+        self.assertFalse((self.data / "catalog.sqlite3").exists())
+
+    def test_damaged_stored_text_is_an_error_not_a_citation(self):
+        self.add("1", "amber flag\n")
+        with closing(sqlite3.connect(self.data / "catalog.sqlite3")) as db, db:
+            db.execute("UPDATE document SET body = x'00'")
+        self.assertIn("cold-memory:", self.run_cli("recall", "--version", "1", "amber", success=False).stderr)
+        self.assertNotIn("Traceback", self.run_cli("recall", "--version", "1", "amber", success=False).stderr)
 
     def test_query_punctuation_is_not_executed_as_fts_operators(self):
         self.add("1", "amber flag\nblue flag\n")

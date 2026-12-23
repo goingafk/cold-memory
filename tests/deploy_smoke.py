@@ -85,6 +85,19 @@ def guest_smoke():
     receipt, result = map(json.loads, output.splitlines())
     verify_hit(receipt, result)
     print("PASS: Debian guest install and reinstall, non-root catalog, offline recall, host and mount guards")
+    upgraded = checked(
+        *docker, "--tmpfs", "/srv/cold-memory:rw,nosuid,nodev,size=16m", BASE, "bash", "-ec",
+        "bash /src/scripts/install-ct.sh >&2; "
+        "runuser -u cold-memory -- python3 -c \"import sqlite3; "
+        "db = sqlite3.connect('/srv/cold-memory/store/catalog.sqlite3'); "
+        "db.execute('CREATE VIRTUAL TABLE evidence USING fts5(source UNINDEXED, version UNINDEXED, "
+        "revision UNINDEXED, line UNINDEXED, text)'); "
+        "db.execute('INSERT INTO evidence VALUES (?, ?, ?, ?, ?)', ('demo', '1', 'a', 4, 'amber flag')); "
+        "db.commit()\"; "
+        "bash /src/scripts/install-ct.sh >&2; cold-memory recall --version 1 amber",
+    )
+    assert json.loads(upgraded)["matches"][0]["line"] == 4, upgraded
+    print("PASS: reinstalling converts a catalog written by an older version")
     untouched = checked(
         *docker, "--tmpfs", "/srv/cold-memory:rw,nosuid,nodev,size=16m", BASE, "bash", "-ec",
         "install -d /srv/cold-memory/store; "

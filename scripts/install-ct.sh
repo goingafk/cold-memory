@@ -50,4 +50,6 @@ install -d -m 0755 /usr/local/lib/cold-memory /usr/local/bin
 install -m 0644 -- "$repo/cold_memory.py" /usr/local/lib/cold-memory/cold_memory.py
 install -m 0755 -- "$repo/scripts/ct-launch.sh" /usr/local/bin/cold-memory
 cold-memory --help >/dev/null
+# Convert a catalog from an older version. Does nothing if there is none, or it is current.
+cold-memory upgrade >/dev/null
 printf 'Cold Memory installed. Run cold-memory --help. Data: /srv/cold-memory/store.\n'
