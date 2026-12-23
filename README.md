@@ -22,7 +22,7 @@ bash proxmox-create.sh
 
 It asks for the container ID, storage pool, data size, CPU, memory and network, then shows a summary. Nothing is created until you confirm. It then downloads the Debian 13 template if needed, creates an unprivileged container with a separate data volume at `/srv/cold-memory`, installs a pinned Cold Memory commit and checks an import and recall. The data volume defaults to 8 GiB; 186 GiB is just under 200 GB. It is included in `vzdump` backups. If a step fails after creation, the container is left in place and the script prints how to remove it.
 
-`bash proxmox-create.sh --update CTID` reinstalls the CLI and keeps the catalog. `--yes` skips the questions; `--help` lists the settings. The script has been tested against fake Proxmox commands, not yet on a real Proxmox host.
+`bash proxmox-create.sh --update CTID` reinstalls the CLI and keeps the catalog. `--yes` skips the questions; `--help` lists the settings. Creation, install and a reboot have been checked on a real Proxmox host; the other paths, including `--update`, are tested against fake Proxmox commands.
 
 ### Native Proxmox CT
 
@@ -89,7 +89,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/deploy_smoke.py
 ```
 
-The smoke suite builds the Docker image, tests persistence across new containers, and runs the native installer twice in a disposable Debian-based Docker guest with an explicit mount. It separately checks `--install-deps` on a fresh Debian 13 image; that check needs access to the Debian package repositories. The Proxmox host script runs against fake Proxmox commands, with the real installer behind them. A real Proxmox CT boot, mount lifetime, backup and quota enforcement still need their own acceptance pass.
+The smoke suite builds the Docker image, tests persistence across new containers, and runs the native installer twice in a disposable Debian-based Docker guest with an explicit mount. It separately checks `--install-deps` on a fresh Debian 13 image; that check needs access to the Debian package repositories. The Proxmox host script runs against fake Proxmox commands, with the real installer behind them. On a real Proxmox host, container creation and the data mount after a reboot have been checked once. Backup, restore and a full data volume still need their own acceptance pass.
 
 ## Licence
 
