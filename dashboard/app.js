@@ -1,6 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const SHADES = ["#8fbccb", "#b9d6df", "#6fa6ba", "#d5e7ed", "#a3c9d5", "#5b95ab", "#c5dde5"];
+const SHADES = ["#1f9fe0", "#7fe0f2", "#22bfa9", "#b4ea5e", "#1570c4", "#5fd6b8", "#c9f4fb"];
 const MAX_LAYERS = 14;
 const TEXT_FILE = /\.(txt|md|mdx|markdown|rst|adoc|html?)$/i;
 let state = null, selected = null, detailFor = "", timer = 0, noticeTimer = 0;
@@ -113,7 +113,7 @@ function draw() {
   const largest = Math.max(1, ...state.sets.map((item) => item.bytes));
   const add = el("button", { className: "core empty", type: "button", onclick: openAdd },
     el("span", { className: "tube", textContent: "+" }), el("span", { className: "name", textContent: "Add docs" }),
-    el("span", { className: "facts", textContent: "Download or upload" }), el("span", { className: "facts", textContent: "a new set" }));
+    el("span", { className: "facts", textContent: "Download or upload a new set" }));
   add.dataset.key = "add";
   const scroll = $("rack").scrollLeft;
   $("rack").replaceChildren(...state.sets.map((item) => core(item, largest)), add);
@@ -121,6 +121,7 @@ function draw() {
   if (focused) [...$("rack").children].find((node) => node.dataset.key === focused)?.focus({ preventScroll: true });
   $("legend").hidden = !state.sets.length;
   $("storage").textContent = `About ${size(state.disk.catalog)} used by stored docs, ${size(state.disk.free)} free of ${size(state.disk.total)}`;
+  $("gauge").firstChild.style.width = `${100 * (1 - state.disk.free / state.disk.total)}%`;
   drawJobs();
   drawActivity();
   if (selected && !state.sets.some((item) => key(item) === selected)) selected = null;
@@ -188,7 +189,6 @@ function drawDetail() {
     await settled();
     notice("Changes saved");
   }) },
-    el("h2", { textContent: `${item.name} ${item.version}` }),
     el("p", { className: "quiet" }, `Stored ${ago(item.imported_at)} from `, web
       ? el("a", { href: item.origin, target: "_blank", rel: "noreferrer", textContent: item.origin.split("/").slice(3, 5).join("/") })
       : item.origin.startsWith("uploaded") ? "uploaded files" : item.origin.startsWith("files imported") ? "files added one at a time" : item.origin),
@@ -222,7 +222,10 @@ function drawDetail() {
   });
   folder.onchange = load;
   filter.oninput = load;
-  $("detail").replaceChildren(el("div", {}, form, el("div", {},
+  const close = el("button", { type: "button", className: "close", onclick: () => select(item) });
+  close.setAttribute("aria-label", "Close");
+  $("detail").replaceChildren(el("div", { className: "title" }, el("h2", { textContent: `${item.name} ${item.version}` }), close),
+    el("div", { className: "pane split" }, form, el("div", {},
     el("div", { className: "filters" }, el("div", {}, el("label", { htmlFor: "browse-folder", textContent: "Folder" }), folder),
       el("div", {}, el("label", { htmlFor: "browse-filter", textContent: "File name contains" }), filter)), count, list)));
   load();
@@ -265,10 +268,10 @@ $("search").onsubmit = attempt(async () => {
   const found = await ask(`/api/search?${query({ q: text })}`);
   const title = { ok: `Lines with every word of “${text}”`, partial: `No line has every word of “${text}”. These share some of them` }[found.status]
     ?? `Nothing stored matches “${text}”`;
-  $("results").replaceChildren(el("div", { className: "heading" }, el("h2", { textContent: title }),
+  $("results").replaceChildren(el("div", { className: "title" }, el("h2", { textContent: title }),
     el("button", { className: "plain", textContent: "Clear", onclick: () => { $("results").hidden = true; $("search-text").value = ""; } })));
   if (found.matches.length) {
-    $("results").append(el("ol", {}, ...found.matches.map((match) => el("li", {}, el("button", { type: "button",
+    $("results").append(el("ol", { className: "pane" }, ...found.matches.map((match) => el("li", {}, el("button", { type: "button",
       onclick: attempt(() => read(match.source, match.version, match.line)) }, match.text.trim().slice(0, 300),
       el("span", { className: "where", textContent: `${match.source}, ${match.version}, line ${match.line}` }))))));
   }

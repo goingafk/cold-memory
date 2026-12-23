@@ -9,14 +9,16 @@
 </head>
 <body>
 <main id="signin" hidden>
-  <form id="signin-form">
-    <h1>Cold Memory</h1>
+  <form id="signin-form" class="window">
+    <div class="title"><h1>Cold Memory</h1></div>
+    <div class="pane">
     <label for="password">Password</label>
     <input id="password" type="password" autocomplete="current-password" required>
     <button class="primary">Sign in</button>
     <p id="signin-error" role="alert"></p>
     <p class="quiet">The password was shown when the dashboard was turned on. It is also in
       /etc/cold-memory/dashboard-password on the machine running Cold Memory.</p>
+    </div>
   </form>
 </main>
 <div id="app" hidden>
@@ -29,22 +31,22 @@
     <button id="signout" class="plain">Sign out</button>
   </header>
   <main>
-    <section id="results" aria-label="Search results" hidden></section>
+    <section id="results" class="window" aria-label="Search results" hidden></section>
     <section id="vault" aria-label="Stored docs">
       <div id="rack"></div>
-      <div id="floor"><span id="storage"></span><span id="legend">Each core is one set of docs. Taller holds more; each layer is a folder.</span></div>
+      <div id="floor"><div id="disk"><span id="gauge" aria-hidden="true"><span></span></span><span id="storage"></span></div><span id="legend">Each core is one set of docs. Taller holds more; each layer is a folder.</span></div>
     </section>
     <section id="jobs" aria-live="polite" hidden></section>
-    <section id="detail" aria-label="Selected docs" hidden></section>
+    <section id="detail" class="window" aria-label="Selected docs" hidden></section>
     <div id="lower">
-      <section><h2>Activity</h2><ol id="activity"></ol></section>
-      <section><h2>Asked for, not found</h2><p id="search-count" class="quiet"></p><ul id="missing"></ul></section>
+      <section class="window"><div class="title"><h2>Activity</h2></div><div class="pane"><ol id="activity"></ol></div></section>
+      <section class="window"><div class="title"><h2>Asked for, not found</h2></div><div class="pane"><p id="search-count" class="quiet"></p><ul id="missing"></ul></div></section>
     </div>
   </main>
 </div>
-<dialog id="add-dialog" aria-labelledby="add-title">
-  <form id="add-form">
-    <h2 id="add-title">Add docs</h2>
+<dialog id="add-dialog" class="window" aria-labelledby="add-title">
+  <div class="title"><h2 id="add-title">Add docs</h2><button type="button" class="close" aria-label="Close" data-close></button></div>
+  <form id="add-form" class="pane">
     <fieldset id="add-kind"><legend>Where are they?</legend>
       <label><input type="radio" name="kind" value="known" checked> Ready to download</label>
       <label><input type="radio" name="kind" value="repo"> Another GitHub repository</label>
@@ -63,14 +65,14 @@
     <div class="actions"><button class="primary" id="add-submit">Add docs</button><button type="button" class="plain" data-close>Cancel</button></div>
   </form>
 </dialog>
-<dialog id="remove-dialog" aria-labelledby="remove-title">
-  <h2 id="remove-title"></h2>
-  <p id="remove-text"></p>
-  <div class="actions"><button class="danger" id="remove-confirm">Remove docs</button><button class="plain" data-close>Keep them</button></div>
+<dialog id="remove-dialog" class="window" aria-labelledby="remove-title">
+  <div class="title"><h2 id="remove-title"></h2><button type="button" class="close" aria-label="Close" data-close></button></div>
+  <div class="pane"><p id="remove-text"></p>
+  <div class="actions"><button class="danger" id="remove-confirm">Remove docs</button><button class="plain" data-close>Keep them</button></div></div>
 </dialog>
-<dialog id="reader" aria-labelledby="reader-title">
-  <div id="reader-head"><h2 id="reader-title"></h2><button class="plain" data-close>Close</button></div>
-  <div id="reader-text" tabindex="0"></div>
+<dialog id="reader" class="window" aria-labelledby="reader-title">
+  <div class="title"><h2 id="reader-title"></h2><button type="button" class="close" aria-label="Close" data-close></button></div>
+  <div id="reader-text" class="pane" tabindex="0"></div>
 </dialog>
 <p id="notice" role="status"></p>
 <script src="/app.js"></script>
