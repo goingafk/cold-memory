@@ -1,0 +1,132 @@
+"""Download complete documentation sets from GitHub. The only part that uses the internet."""
+
+from contextlib import closing
+import fcntl
+import json
+import re
+import shutil
+import ssl
+import tarfile
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+import cold_memory
+
+# name: (repository, docs folder, ref for "latest", whether a version is also a branch name)
+KNOWN = {
+    "python": ("python/cpython", "Doc", "main", True),
+    "flutter": ("flutter/website", "sites/docs/src/content", "main", False),
+    "supabase": ("supabase/supabase", "apps/docs/content", "master", False),
+    "proxmox": ("proxmox/pve-docs", "", "master", False),
+    "godot": ("godotengine/godot-docs", "", "master", True),
+}
+LOCAL_ONLY = {
+    "unreal": "Unreal docs are not on GitHub. Epic ships them with the engine install: unpack the archives in "
+              "Engine/Documentation/Builds, then run cold-memory import-dir --source unreal --version <version> <folder>",
+}
+MIN_FREE_BYTES = 2 * 1024 ** 3
+SAFE_PATH = re.compile(r"[A-Za-z0-9_][\w.-]*(?:/[\w.-]+)*")
+
+
+def resolve(docs, version, repo=None, path=None, ref=None):
+    """Return (repository, ref, folder), accepting only plain GitHub names."""
+    cold_memory.validate_collection(docs)
+    cold_memory.validate_version(version)
+    if not repo:
+        if docs in LOCAL_ONLY:
+            raise ValueError(LOCAL_ONLY[docs])
+        if docs not in KNOWN:
+            raise ValueError(f"{docs} is not a known set of docs; give its GitHub repo as owner/name, "
+                             f"and the docs folder as path. Known: {', '.join(sorted(KNOWN))}")
+        repo, folder, latest, branches = KNOWN[docs]
+        if version != "latest" and not branches and not ref:
+            raise ValueError(f"{docs} docs are published for the latest version only; use version latest, or give a ref")
+        path = folder if path is None else path
+        ref = ref or (latest if version == "latest" else version)
+    ref, path = ref or "HEAD", (path or "").strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9][\w-]*/[\w.-]+", repo) or repo.endswith(("/.", "/..")):
+        raise ValueError("repo must look like owner/name")
+    for value in filter(None, (ref, path)):
+        if not SAFE_PATH.fullmatch(value) or ".." in value:
+            raise ValueError(f"unsupported ref or path: {value}")
+    return repo, ref, path
+
+
+def open_url(url):
+    context = ssl.create_default_context()
+    system = Path("/etc/ssl/cert.pem")
+    if not context.get_ca_certs() and system.exists():  # python.org builds on macOS ship without certificates
+        context.load_verify_locations(system)
+    return urlopen(Request(url, headers={"User-Agent": "cold-memory"}), timeout=60, context=context)
+
+
+def archive_files(archive, folder):
+    """Yield text files under folder from a streamed archive; nothing is unpacked to disk."""
+    prefix = folder + "/" if folder else ""
+    for member in archive:
+        name = member.name.partition("/")[2]
+        if not member.isfile() or not name.startswith(prefix):
+            continue
+        name = name[len(prefix):]
+        if cold_memory.is_text_file(name) and not any(part.startswith(".") for part in name.split("/")):
+            yield name, archive.extractfile(member).read(cold_memory.MAX_FILE_BYTES + 1)
+
+
+def fetch(db_path, docs, version, repo=None, path=None, ref=None, opener=open_url):
+    repo, ref, folder = resolve(docs, version, repo, path, ref)
+    try:
+        with closing(opener(f"https://codeload.github.com/{repo}/tar.gz/{ref}")) as response, \
+                tarfile.open(fileobj=response, mode="r|gz") as archive:
+            def origin():
+                commit = archive.pax_headers.get("comment", ref)
+                return f"https://github.com/{repo}/tree/{commit}" + (f"/{folder}" if folder else "")
+
+            return cold_memory.import_collection(db_path, docs, version, archive_files(archive, folder), origin)
+    except tarfile.TarError as exc:
+        raise OSError(f"the download was incomplete or damaged: {exc}") from exc
+
+
+def status_path(db_path):
+    return db_path.parent / "fetch-status.json"
+
+
+def last_download(db_path):
+    """Return the latest download's state, noticing one that died without reporting."""
+    try:
+        state = json.loads(status_path(db_path).read_text("utf-8"))
+        if state["status"] == "downloading":
+            with (db_path.parent / "fetch.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state["status"] = "interrupted"
+        return state
+    except BlockingIOError:
+        return state
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def run(db_path, docs, version, repo=None, path=None, ref=None):
+    """Fetch, one download at a time, recording the state for other processes."""
+    resolve(docs, version, repo, path, ref)
+    if shutil.disk_usage(db_path.parent).free < MIN_FREE_BYTES:
+        raise ValueError("less than 2 GiB free on the data volume; nothing was downloaded")
+
+    def record(status, **detail):
+        target = status_path(db_path)
+        partial = target.with_suffix(".partial")
+        partial.write_text(json.dumps({"docs": docs, "version": version, "status": status, **detail}), "utf-8")
+        partial.replace(target)
+
+    with (db_path.parent / "fetch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another download is running; try again when it has finished") from None
+        record("downloading")
+        try:
+            result = fetch(db_path, docs, version, repo, path, ref)
+        except BaseException as exc:
+            record("failed", error=str(exc) or type(exc).__name__)
+            raise
+        record("done", files=result["added"] + result["updated"] + result["unchanged"])
+        return result

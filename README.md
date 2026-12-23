@@ -1,6 +1,39 @@
 # Cold Memory
 
-An offline CLI pilot for version-scoped recall. Import a small local UTF-8 text source and get a short result with the source ID, version, line number and SHA-256 revision. No model, web server, MCP endpoint or outbound recall is needed. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores a compressed copy of the text for citations, with line endings normalised, not a backup of the originals.
+A local library of complete documentation sets that any AI can search without the internet. Every result carries its source, version and line number. Searching never uses the network; downloading docs is a separate command. No model or web server is needed. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores a compressed copy of the text for citations, with line endings normalised, not a backup of the originals.
+
+## Complete docs, offline
+
+```bash
+cold-memory fetch python --version 3.12      # downloads the whole set from GitHub, once
+cold-memory fetch kit --repo owner/kit --path docs
+cold-memory import-dir --source notes --version latest /path/to/folder
+cold-memory list
+cold-memory export --source python python-pack.sqlite3
+```
+
+- `fetch` knows `flutter`, `godot`, `proxmox`, `python` and `supabase`; anything else needs its GitHub repository. Running it again refreshes the set. It contacts only `codeload.github.com` and unpacks nothing to disk.
+- `import-dir` reads `.txt`, `.md`, `.mdx`, `.markdown`, `.rst`, `.adoc` and `.html` files in every subfolder. HTML is reduced to its visible text, so its line numbers refer to that text. Hidden files and symbolic links are ignored; files it cannot use are reported.
+- Both make the stored set match the source exactly in one transaction: changed files are updated and missing ones removed. A failure keeps the previous set. Documents stored with `import` under the same name and version (`python/...`) count as part of the set.
+- `export` writes a self-contained catalog holding only the chosen docs. Put it in an empty data directory as `catalog.sqlite3` to use it elsewhere.
+- Unreal Engine docs are not on GitHub. Epic ships them inside the engine install; unpack `Engine/Documentation/Builds` and use `import-dir`.
+- Downloaded docs keep their own licences. Check them before sharing an export.
+
+## Connect an AI (MCP)
+
+`cold-memory serve-mcp` offers four tools over standard input and output: `search_docs`, `read_docs`, `list_docs` and `add_docs`. The first three work offline. `add_docs` lets the AI download a missing set; downloads longer than 40 seconds continue in the background. Any MCP client that can start a local command can use it:
+
+```json
+{"mcpServers": {"cold-memory": {"command": "ssh", "args": ["-i", "/path/to/key", "-o", "BatchMode=yes", "root@CONTAINER"]}}}
+```
+
+For a container, allow an SSH key first. That key can only start the AI tools: no shell, other commands or forwarding.
+
+```bash
+pct exec CTID -- /usr/local/sbin/cold-memory-allow-key 'ssh-ed25519 AAAA... name'
+```
+
+Search matches words within a line; it does not understand meaning. When no line holds every word, it returns lines sharing some of them, marked `partial`.
 
 ## Choose an install path
 
@@ -33,7 +66,7 @@ It asks for the container ID, storage pool, data size, CPU, memory and network, 
 bash scripts/install-ct.sh
 ```
 
-If Python is absent, re-run with `--install-deps` to get Debian's Python from its package repositories. The script refuses to run on the Proxmox host or without the dedicated mount. It installs the CLI in `/usr/local`, creates a local service account, and does not start a daemon or listener. Run these demo commands as guest root from a checkout readable by the service account (for example `/opt/cold-memory-src`, not under `/root`):
+If Python is absent, re-run with `--install-deps` to get Debian's Python from its package repositories. The script refuses to run on the Proxmox host or without the dedicated mount. It installs the CLI in `/usr/local`, creates a local service account, and does not start a daemon or listener. SSH access is off until you run `cold-memory-allow-key`. Run these demo commands as guest root from a checkout readable by the service account (for example `/opt/cold-memory-src`, not under `/root`):
 
 ```bash
 cold-memory import --source workspace --version 1 "$PWD/demo/workspace-v1.txt"

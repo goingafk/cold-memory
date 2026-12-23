@@ -124,6 +124,27 @@ def guest_deps_smoke():
     print("PASS: fresh Debian 13 guest installs Python from Debian and recalls evidence")
 
 
+def ssh_smoke():
+    """Log in with an allowed key and check that it reaches the AI tools and nothing else."""
+    hello = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    output = checked(
+        "docker", "run", "--rm", "--mount", f"type=bind,source={ROOT},target=/src,readonly",
+        "--tmpfs", "/srv/cold-memory:rw,nosuid,nodev,size=16m",
+        "debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
+        "bash", "-ec",
+        "bash /src/scripts/install-ct.sh --install-deps >&2; "
+        "if cold-memory-allow-key 'ssh-ed25519 AAAA\ncommand' >&2; then exit 9; fi; "
+        "apt-get install -y --no-install-recommends openssh-client >&2; ssh-keygen -q -t ed25519 -N '' -f /tmp/key; "
+        "cold-memory-allow-key \"$(cat /tmp/key.pub)\" >&2; cold-memory-allow-key \"$(cat /tmp/key.pub)\" >&2; "
+        "test \"$(wc -l </root/.ssh/authorized_keys)\" = 1; /usr/sbin/sshd; "
+        "ssh='ssh -i /tmp/key -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@127.0.0.1'; "
+        f"echo '{hello}' | $ssh; echo '{hello}' | $ssh 'cat /etc/shadow'",
+    )
+    replies = [json.loads(line) for line in output.splitlines()]
+    assert len(replies) == 2 and all(len(reply["result"]["tools"]) == 4 for reply in replies), output
+    print("PASS: an allowed SSH key reaches the AI tools and cannot run other commands")
+
+
 def proxmox_smoke():
     """Run the host script against fake Proxmox tools; the in-guest installer is the real one."""
     def host(script, pve=True, error=None, data=None, **fake):
@@ -186,7 +207,7 @@ def proxmox_smoke():
 
 
 if __name__ == "__main__":
-    suite = sys.argv[1:] or ["docker", "guest", "guest-deps", "proxmox"]
+    suite = sys.argv[1:] or ["docker", "guest", "guest-deps", "ssh", "proxmox"]
     for name in suite:
         {"docker": docker_smoke, "guest": guest_smoke, "guest-deps": guest_deps_smoke,
-         "proxmox": proxmox_smoke}[name]()
+         "ssh": ssh_smoke, "proxmox": proxmox_smoke}[name]()

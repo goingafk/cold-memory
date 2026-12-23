@@ -12,6 +12,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: bash -n scripts/install-ct.sh && bash -n scripts/ct-launch.sh && bash -n scripts/proxmox-create.sh
+      - run: bash -n scripts/install-ct.sh && bash -n scripts/ct-launch.sh && bash -n scripts/proxmox-create.sh && bash -n scripts/allow-key.sh
       - run: python3 -m unittest discover -s tests -v
       - run: python3 tests/deploy_smoke.py

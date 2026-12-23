@@ -23,12 +23,17 @@ mount=/srv/cold-memory
 [[ ! -L "$mount/store" ]] || fail 'data store may not be a symlink'
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-[[ -r "$repo/cold_memory.py" && -r "$repo/scripts/ct-launch.sh" ]] || fail 'run from a complete source checkout'
+[[ -r "$repo/cold_memory.py" && -r "$repo/cold_memory_mcp.py" && -r "$repo/cold_memory_fetch.py" &&
+  -r "$repo/scripts/ct-launch.sh" && -r "$repo/scripts/allow-key.sh" ]] || fail 'run from a complete source checkout'
 
 if ! command -v python3 >/dev/null; then
   (( install_deps )) || fail 'python3 missing; re-run with --install-deps to install the Debian package'
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+fi
+if (( install_deps )) && [[ ! -e /etc/ssl/certs/ca-certificates.crt ]]; then
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates
 fi
 python3 -I -c 'import sqlite3; sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE test USING fts5(text)")'
 getent passwd cold-memory >/dev/null || useradd --system --user-group --no-create-home \
@@ -47,8 +52,10 @@ for catalog in "$mount/store/catalog.sqlite3"{,-journal,-wal,-shm}; do
   }
 done
 install -d -m 0755 /usr/local/lib/cold-memory /usr/local/bin
-install -m 0644 -- "$repo/cold_memory.py" /usr/local/lib/cold-memory/cold_memory.py
+install -m 0644 -- "$repo"/cold_memory{,_mcp,_fetch}.py /usr/local/lib/cold-memory/
 install -m 0755 -- "$repo/scripts/ct-launch.sh" /usr/local/bin/cold-memory
+install -d -m 0755 /usr/local/sbin
+install -m 0755 -- "$repo/scripts/allow-key.sh" /usr/local/sbin/cold-memory-allow-key
 cold-memory --help >/dev/null
 # Convert a catalog from an older version. Does nothing if there is none, or it is current.
 cold-memory upgrade >/dev/null

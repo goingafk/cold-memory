@@ -1,0 +1,246 @@
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "cold_memory.py"
+sys.path.insert(0, str(ROOT))
+import cold_memory  # noqa: E402
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.data, self.docs = self.root / "data", self.root / "docs"
+        self.data.mkdir()
+        self.docs.mkdir()
+        self.db = self.data / "catalog.sqlite3"
+        self.env = {**os.environ, "COLD_MEMORY_DATA_DIR": str(self.data)}
+
+    def write(self, name, text):
+        path = self.docs / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+
+    def cli(self, *args, ok=True, data=None):
+        run = subprocess.run([sys.executable, str(CLI), *map(str, args)], env=self.env, input=data,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode == 0, ok, run.stderr or run.stdout)
+        return json.loads(run.stdout) if ok else run.stderr
+
+    def import_docs(self, version="1", **kwargs):
+        return self.cli("import-dir", "--source", "kit", "--version", version, self.docs, **kwargs)
+
+    def recall(self, version, query):
+        return self.cli("recall", "--version", version, query)["matches"]
+
+
+class ImportDirTest(Base):
+    def test_imports_nested_text_and_reports_each_skipped_file(self):
+        self.write("guide/start.md", "Intro\nThe amber switch\n")
+        self.write("api.rst", "The violet switch\n")
+        self.write("logo.png", b"\x89PNG")
+        self.write("latin.txt", b"caf\xe9 switch\n")
+        self.write("empty.md", "\n")
+        self.write(".git/notes.md", "hidden switch\n")
+        os.symlink(self.docs / "api.rst", self.docs / "link.rst")
+        result = self.import_docs()
+        self.assertEqual((result["added"], result["updated"], result["removed"]), (2, 0, 0))
+        self.assertEqual({item["file"]: item["reason"] for item in result["skipped"]},
+                         {"latin.txt": "not UTF-8 text", "empty.md": "no text"})
+        hit, = self.recall("1", "amber switch")
+        self.assertEqual((hit["source"], hit["line"]), ("kit/guide/start.md", 2))
+        self.assertEqual(self.recall("1", "hidden"), [])
+
+    def test_rerun_updates_removes_and_skips_unchanged_for_one_version_only(self):
+        self.write("a.md", "amber\n")
+        self.write("b.md", "blue\n")
+        self.write("c.md", "cyan\n")
+        self.import_docs("1")
+        self.import_docs("2")
+        self.write("a.md", "violet\n")
+        (self.docs / "b.md").unlink()
+        result = self.import_docs("2")
+        self.assertEqual([result[k] for k in ("added", "updated", "unchanged", "removed")], [0, 1, 1, 1])
+        self.assertEqual(self.recall("2", "amber") + self.recall("2", "blue"), [])
+        self.assertEqual(len(self.recall("1", "amber") + self.recall("1", "blue")), 2)
+
+    def test_folder_without_usable_text_leaves_the_collection_alone(self):
+        self.write("a.md", "amber\n")
+        self.import_docs()
+        (self.docs / "a.md").unlink()
+        self.assertIn("no usable text", self.import_docs(ok=False))
+        self.assertEqual(len(self.recall("1", "amber")), 1)
+
+    def test_similar_collection_names_do_not_affect_each_other(self):
+        self.write("a.md", "amber\n")
+        self.cli("import-dir", "--source", "kit_x", "--version", "1", self.docs)
+        self.cli("import-dir", "--source", "kitax", "--version", "1", self.docs)
+        self.write("b.md", "blue\n")
+        (self.docs / "a.md").unlink()
+        self.cli("import-dir", "--source", "kit_x", "--version", "1", self.docs)
+        self.assertEqual([m["source"] for m in self.recall("1", "amber")], ["kitax/a.md"])
+
+    def test_file_over_one_mebibyte_keeps_original_line_numbers(self):
+        self.write("big.txt", "filler text here\n" * 80000 + "needle amber\n")
+        self.import_docs()
+        self.assertEqual(self.recall("1", "needle")[0]["line"], 80001)
+
+    def test_html_is_reduced_to_its_readable_text(self):
+        self.write("page.html", "<html><head><title>Kit</title><style>p{color:amber}</style></head><body>"
+                   "<nav>menu amber</nav><h1>Actors</h1><p>Spawn &amp; <b>destroy</b> actors</p>"
+                   "<script>var amber</script><pre>one\n  two</pre></body></html>")
+        self.import_docs()
+        self.assertEqual(self.recall("1", "destroy")[0]["text"], "Spawn & destroy actors")
+        self.assertEqual(self.recall("1", "two")[0]["text"], "  two")
+        self.assertEqual(self.recall("1", "amber"), [])
+
+
+class SearchTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.write("a.md", "Start\nThe amber switch opens the gate\nMore\n")
+        self.import_docs("1")
+        self.cli("import-dir", "--source", "other", "--version", "9", self.docs)
+
+    def test_search_can_span_everything_or_one_collection(self):
+        found = cold_memory.search(self.db, "amber switch")
+        self.assertEqual({m["source"] for m in found["matches"]}, {"kit/a.md", "other/a.md"})
+        found = cold_memory.search(self.db, "amber switch", collection="kit", version="1")
+        self.assertEqual((found["status"], [m["source"] for m in found["matches"]]), ("ok", ["kit/a.md"]))
+        self.assertEqual(cold_memory.search(self.db, "amber", collection="ki")["matches"], [])
+
+    def test_search_labels_a_loose_match_as_partial(self):
+        found = cold_memory.search(self.db, "how does the amber lever open", collection="kit")
+        self.assertEqual((found["status"], found["matches"][0]["line"]), ("partial", 2))
+        self.assertEqual(cold_memory.search(self.db, "the zebra")["status"], "insufficient_evidence")
+
+    def test_read_returns_surrounding_lines(self):
+        page = cold_memory.read_lines(self.db, "kit/a.md", "1", 2, 5)
+        self.assertEqual([(line["line"], line["text"]) for line in page["lines"]],
+                         [(2, "The amber switch opens the gate"), (3, "More"), (4, "")])
+        self.assertEqual(cold_memory.read_lines(self.db, "kit/none.md", "1", 1, 5)["status"],
+                         "insufficient_evidence")
+
+    def test_list_reports_each_collection_with_size_and_age(self):
+        kit, other = self.cli("list")["collections"]
+        self.assertEqual((kit["name"], kit["version"], kit["files"], other["name"]), ("kit", "1", 1, "other"))
+        self.assertRegex(kit["imported_at"], r"^\d{4}-\d\d-\d\dT")
+
+    def test_export_writes_a_portable_catalog_with_only_the_chosen_docs(self):
+        pack = self.root / "pack.sqlite3"
+        self.assertEqual(self.cli("export", "--source", "kit", pack)["files"], 1)
+        self.assertEqual({m["source"] for m in cold_memory.search(pack, "amber")["matches"]}, {"kit/a.md"})
+        self.assertIn("already exists", self.cli("export", "--source", "kit", pack, ok=False))
+        self.assertIn("nothing to export", self.cli("export", "--source", "nope", self.root / "x", ok=False))
+        self.assertFalse((self.root / "x").exists())
+
+
+class FetchTest(Base):
+    def archive(self, files, commit="c" * 40):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.PAX_FORMAT,
+                          pax_headers={"comment": commit}) as tar:
+            for name, body in files.items():
+                info = tarfile.TarInfo("repo-main/" + name)
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        out.seek(0)
+        return out
+
+    def test_fetch_stores_the_whole_docs_folder_with_its_origin(self):
+        import cold_memory_fetch as fetch
+        urls = []
+
+        def opener(url):
+            urls.append(url)
+            return self.archive({"docs/a.md": b"amber\n", "docs/sub/b.md": b"blue\n", "src/c.md": b"cyan\n"})
+
+        result = fetch.fetch(self.db, "kit", "2", repo="owner/kit", path="docs", ref="main", opener=opener)
+        self.assertEqual(urls, ["https://codeload.github.com/owner/kit/tar.gz/main"])
+        self.assertEqual(result["added"], 2)
+        listed, = cold_memory.list_collections(self.db)
+        self.assertEqual(listed["origin"], "https://github.com/owner/kit/tree/" + "c" * 40 + "/docs")
+        self.assertEqual(cold_memory.search(self.db, "cyan")["matches"], [])
+
+    def test_fetch_accepts_only_plain_github_names(self):
+        import cold_memory_fetch as fetch
+        for bad in ({"repo": "http://10.0.0.1/x"}, {"repo": "a/b/c"}, {"repo": "a/.."}, {"path": "../etc"},
+                    {"ref": "main?x"}, {"ref": "a/../b"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fetch.fetch(self.db, "kit", "1", **{"repo": "owner/kit", **bad}, opener=self.fail)
+
+    def test_known_docs_need_no_repository_and_unreal_explains_the_local_route(self):
+        import cold_memory_fetch as fetch
+        self.assertEqual(fetch.resolve("python", "3.12")[:2], ("python/cpython", "3.12"))
+        self.assertEqual(fetch.resolve("flutter", "latest")[1], "main")
+        with self.assertRaisesRegex(ValueError, "engine install"):
+            fetch.resolve("unreal", "5.6")
+        with self.assertRaisesRegex(ValueError, "repo"):
+            fetch.resolve("mystery", "latest")
+
+    def test_failed_download_keeps_the_previous_docs(self):
+        import cold_memory_fetch as fetch
+        good = lambda url: self.archive({"a.md": b"amber\n"})
+        fetch.fetch(self.db, "kit", "1", repo="owner/kit", opener=good)
+        broken = io.BytesIO(self.archive({"a.md": os.urandom(50000)}).read()[:20000])
+        with self.assertRaises((OSError, EOFError, tarfile.TarError, ValueError)):
+            fetch.fetch(self.db, "kit", "1", repo="owner/kit", opener=lambda url: broken)
+        self.assertEqual(len(cold_memory.search(self.db, "amber")["matches"]), 1)
+
+
+class McpTest(Base):
+    def talk(self, *messages):
+        run = subprocess.run([sys.executable, "-I", str(CLI), "serve-mcp"], env=self.env, timeout=30, text=True,
+                             input="".join(json.dumps(m) + "\n" for m in messages), capture_output=True)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        return [json.loads(line) for line in run.stdout.splitlines()]
+
+    def call(self, tool, **arguments):
+        reply, = self.talk({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": tool, "arguments": arguments}})
+        return reply["result"]
+
+    def test_handshake_lists_tools_and_ignores_notifications(self):
+        hello, tools, unknown = self.talk(
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 2, "method": "nope"})
+        self.assertEqual(hello["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual({t["name"] for t in tools["result"]["tools"]},
+                         {"search_docs", "read_docs", "list_docs", "add_docs"})
+        self.assertEqual(unknown["error"]["code"], -32601)
+
+    def test_search_then_read(self):
+        self.write("a.md", "Start\nThe amber switch\n")
+        self.import_docs("1")
+        found = json.loads(self.call("search_docs", query="amber switch", docs="kit")["content"][0]["text"])
+        self.assertEqual((found["status"], found["matches"][0]["line"]), ("ok", 2))
+        page = json.loads(self.call("read_docs", source="kit/a.md", version="1")["content"][0]["text"])
+        self.assertEqual(page["lines"][0]["text"], "Start")
+
+    def test_miss_names_the_docs_that_are_stored(self):
+        found = json.loads(self.call("search_docs", query="amber", docs="unreal")["content"][0]["text"])
+        self.assertEqual(found["status"], "docs_not_stored")
+
+    def test_bad_arguments_are_a_tool_error_and_the_server_survives(self):
+        bad, good = self.talk(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_docs", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertTrue(bad["result"]["isError"])
+        self.assertEqual(good["result"], {})
+
+    def test_add_docs_reports_a_refused_download(self):
+        result = self.call("add_docs", docs="unreal", version="5.6")
+        self.assertTrue(result["isError"])
+        self.assertIn("engine install", result["content"][0]["text"])

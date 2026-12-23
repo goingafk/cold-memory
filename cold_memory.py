@@ -3,8 +3,11 @@
 
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 from hashlib import sha256
+from html.parser import HTMLParser
 from itertools import groupby
+import importlib
 import json
 import os
 from pathlib import Path
@@ -15,11 +18,17 @@ import zlib
 
 MAX_SOURCE_BYTES = 1024 * 1024
 MAX_LINE_CHARS = 1000
+# Folder and repository imports meet long one-line paragraphs and generated references.
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_FILE_LINE_CHARS = 10_000
+MAX_COLLECTION_BYTES = 2 * 1024 ** 3
+TEXT_SUFFIXES = {".txt", ".md", ".mdx", ".markdown", ".rst", ".adoc"}
+HTML_SUFFIXES = {".html", ".htm"}
 MAX_QUERY_CHARS = 250
 MAX_REQUEST_BYTES = 4096
 # Each document's text is stored once, compressed. The search index holds no copy of
 # it: an index row is the document number followed by LINE_BITS bits of line number.
-FORMAT = 2
+FORMAT = 3
 LINE_BITS = 21
 SCHEMA = (
     """CREATE TABLE document (
@@ -28,6 +37,12 @@ SCHEMA = (
     "CREATE TABLE declaration (symbol TEXT, id INTEGER, PRIMARY KEY (symbol, id)) WITHOUT ROWID",
     "CREATE VIRTUAL TABLE evidence USING fts5(text, content='')",
 )
+COLLECTIONS = """CREATE TABLE collection (
+    name TEXT, version TEXT, origin TEXT NOT NULL, imported_at TEXT NOT NULL,
+    PRIMARY KEY (name, version)) WITHOUT ROWID"""
+# Left out of a loose search, where one shared word is enough to match a line.
+COMMON_WORDS = set("a an and are as at be by can do does for from how i in is it my of on or should "
+                   "that the this to use what when where which why with you".split())
 API_DIRECTIVE = re.compile(r"^\.\. (?:py:)?(?:function|method|classmethod|staticmethod):: +([\w.]+)\(")
 QUERY_SYMBOL = re.compile(r"\s*([\w]+(?:\.[\w]+)*)")
 GLOB_FORMS = {"glob": "glob", "globbing": "glob", "rglob": "rglob", "rglobbing": "rglob"}
@@ -45,10 +60,11 @@ RECALL_SQL = f"""
     ), best AS MATERIALIZED (
         SELECT evidence.rowid AS id, evidence.rowid IN (SELECT id FROM declarations) AS api, rank AS score
         FROM evidence CROSS JOIN document ON document.id = evidence.rowid >> {LINE_BITS}
-        WHERE evidence MATCH :match AND version = :version
+        WHERE evidence MATCH :match AND (:version IS NULL OR version = :version)
+          AND (:name IS NULL OR source = :name OR (source >= :name || '/' AND source < :name || '0'))
           AND (evidence.rowid IN (SELECT id FROM declarations)
                OR (:prose AND source NOT IN (SELECT source FROM declarations)))
-        ORDER BY api DESC, score, source, evidence.rowid LIMIT 3
+        ORDER BY api DESC, score, source, evidence.rowid LIMIT :limit
     )
     SELECT source, version, revision, best.id & {(1 << LINE_BITS) - 1} AS line, body
     FROM best CROSS JOIN document ON document.id = best.id >> {LINE_BITS}
@@ -111,8 +127,9 @@ def upgrade(db):
             return False
         if found == 1:
             db.execute("ALTER TABLE evidence RENAME TO evidence_v1")
-        for statement in SCHEMA:
+        for statement in SCHEMA if found < 2 else ():
             db.execute(statement)
+        db.execute(COLLECTIONS)
         if found == 1:
             old = db.execute("SELECT source, version, revision, line, text FROM evidence_v1 "
                              "ORDER BY source, version, line")
@@ -124,7 +141,7 @@ def upgrade(db):
         db.execute(f"PRAGMA user_version = {FORMAT}")
     if found == 1:
         db.execute("VACUUM")
-    return found == 1
+    return found > 0
 
 
 def import_source(db_path, source, version, path):
@@ -138,8 +155,7 @@ def import_source(db_path, source, version, path):
     if not lines or any(len(text) > MAX_LINE_CHARS for _, text in lines):
         raise ValueError("source needs nonempty lines of at most 1000 characters")
     revision = sha256(blob).hexdigest()
-    with closing(sqlite3.connect(db_path)) as db:
-        upgrade(db)
+    with closing(open_for_import(db_path)) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
             remove_document(db, source, version)
@@ -147,10 +163,204 @@ def import_source(db_path, source, version, path):
     return {"status": "imported", "revision": revision, "lines": len(lines)}
 
 
-def recall_rows(db, version, terms, symbol, *, prose=True):
+class ReadableText(HTMLParser):
+    """Reduce a documentation page to its visible text, one line per block."""
+    SKIP = {"script", "style", "nav", "head", "footer", "svg"}
+    BLOCK = {"p", "div", "section", "article", "li", "ul", "ol", "dl", "dt", "dd", "table", "tr", "br", "hr",
+             "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "main", "header"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lines, self.line, self.skipping, self.pre = [], "", [], 0
+
+    def end_line(self):
+        text = self.line if self.pre else " ".join(self.line.split())
+        if text.strip():
+            self.lines.append(text)
+        self.line = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skipping.append(tag)
+        elif tag in self.BLOCK:
+            self.end_line()
+            self.pre += tag == "pre"
+        elif tag in ("td", "th"):
+            self.line += " "
+
+    def handle_endtag(self, tag):
+        if tag in self.skipping:
+            del self.skipping[self.skipping.index(tag):]
+        elif tag in self.BLOCK:
+            self.end_line()
+            self.pre = max(0, self.pre - (tag == "pre"))
+
+    def handle_data(self, data):
+        if self.skipping:
+            return
+        if not self.pre:
+            self.line += data
+            return
+        *complete, last = data.split("\n")
+        for text in complete:
+            self.line += text
+            self.end_line()
+        self.line += last
+
+
+def readable(name, blob):
+    """Return a file's text for storage, or raise ValueError with the reason to skip it."""
+    if len(blob) > MAX_FILE_BYTES:
+        raise ValueError("over 8 MiB")
+    try:
+        body = blob.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("not UTF-8 text") from None
+    if Path(name).suffix.lower() in HTML_SUFFIXES:
+        page = ReadableText()
+        page.feed(body)
+        page.close()
+        page.end_line()
+        body = "\n".join(page.lines)
+    body = "\n".join(line.removesuffix("\r") for line in body.split("\n"))
+    lines = numbered_lines(body)
+    if not lines:
+        raise ValueError("no text")
+    if lines[-1][0] >= 1 << LINE_BITS:
+        raise ValueError("too many lines")
+    if max(len(text) for _, text in lines) > MAX_FILE_LINE_CHARS:
+        raise ValueError("a line is over 10,000 characters")
+    return body
+
+
+def is_text_file(name):
+    return Path(name).suffix.lower() in TEXT_SUFFIXES | HTML_SUFFIXES
+
+
+def folder_files(folder):
+    """Yield (relative name, bytes) for text files, without hidden files or symbolic links."""
+    if not folder.is_dir():
+        raise ValueError(f"{folder} is not a folder")
+    for parent, folders, names in os.walk(folder):
+        folders[:] = sorted(name for name in folders if not name.startswith("."))
+        for name in sorted(names):
+            path = Path(parent, name)
+            if not name.startswith(".") and is_text_file(name) and not path.is_symlink():
+                with path.open("rb") as handle:
+                    yield path.relative_to(folder).as_posix(), handle.read(MAX_FILE_BYTES + 1)
+
+
+def open_for_import(db_path):
+    db = sqlite3.connect(db_path)
+    try:
+        upgrade(db)
+        # Readers keep the previous contents while a long import is running.
+        db.execute("PRAGMA journal_mode = WAL")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def validate_collection(name):
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,79}", name):
+        raise ValueError("a docs name needs 1-80 letters, digits, dots, dashes or underscores")
+
+
+def in_collection(name):
+    return "(source >= ? AND source < ?)", (name + "/", name + "0")
+
+
+def import_collection(db_path, name, version, files, origin):
+    """Make name/version match files exactly, in one transaction. origin is called at the end."""
+    validate_collection(name)
+    validate_version(version)
+    counts, skipped, total = dict.fromkeys(("added", "updated", "unchanged", "removed"), 0), [], 0
+    where, bounds = in_collection(name)
+    with closing(open_for_import(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        stale = dict(db.execute(f"SELECT source, revision FROM document WHERE {where} AND version = ?",
+                                (*bounds, version)))
+        seen = set()
+        for file, blob in files:
+            source = f"{name}/{file}"
+            try:
+                if len(source) > 400:
+                    raise ValueError("path over 400 characters")
+                body = readable(file, blob)
+            except ValueError as exc:
+                skipped.append({"file": file, "reason": str(exc)})
+                continue
+            total += len(body)
+            if total > MAX_COLLECTION_BYTES:
+                raise ValueError("docs hold over 2 GiB of text; import a smaller folder")
+            seen.add(source)
+            revision, known = sha256(blob).hexdigest(), stale.get(source)
+            if known == revision:
+                counts["unchanged"] += 1
+                continue
+            if known:
+                remove_document(db, source, version)
+            add_document(db, source, version, revision, body)
+            counts["updated" if known else "added"] += 1
+        if not seen:
+            raise ValueError("no usable text files found; nothing was changed")
+        for source in stale.keys() - seen:
+            remove_document(db, source, version)
+            counts["removed"] += 1
+        db.execute("INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?)",
+                   (name, version, origin(), datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    return {"status": "imported", "docs": name, "version": version, **counts,
+            "skipped_count": len(skipped), "skipped": skipped[:50]}
+
+
+def list_collections(db_path):
+    if not db_path.exists():
+        return []
+    with closing(open_for_reading(db_path)) as db:
+        if not catalog_format(db):
+            return []
+        found = db.execute("SELECT name, version, origin, imported_at FROM collection").fetchall()
+        where = in_collection("")[0]
+        return [{"name": name, "version": version, "origin": origin, "imported_at": when,
+                 "files": db.execute(f"SELECT count(*) FROM document WHERE {where} AND version = ?",
+                                     (*in_collection(name)[1], version)).fetchone()[0]}
+                for name, version, origin, when in found]
+
+
+def export_collection(db_path, name, version, target):
+    """Copy one set of docs into a new catalog file that works on its own."""
+    if target.exists():
+        raise ValueError(f"{target} already exists")
+    where, bounds = in_collection(name)
+    partial = target.with_name(target.name + ".partial")
+    partial.unlink(missing_ok=True)
+    try:
+        with closing(open_for_reading(db_path)) as db, closing(sqlite3.connect(partial)) as pack:
+            upgrade(pack)
+            files = 0
+            with pack:
+                for source, held, revision, body in db.execute(
+                        f"SELECT source, version, revision, body FROM document WHERE {where} "
+                        "AND (? IS NULL OR version = ?)", (*bounds, version, version)):
+                    add_document(pack, source, held, revision, zlib.decompress(body).decode("utf-8"))
+                    files += 1
+                pack.executemany("INSERT INTO collection VALUES (?, ?, ?, ?)", db.execute(
+                    "SELECT * FROM collection WHERE name = ? AND (? IS NULL OR version = ?)",
+                    (name, version, version)).fetchall())
+            if not files:
+                raise ValueError("nothing to export")
+        partial.rename(target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return {"status": "exported", "files": files, "bytes": target.stat().st_size}
+
+
+def recall_rows(db, version, terms, symbol, *, prose=True, name=None, limit=3, loose=False):
     # Quote literal tokens so punctuation cannot change MATCH syntax.
-    match = " AND ".join(f'"{term}"' for term in terms)
-    found = db.execute(RECALL_SQL, {"match": match, "version": version, "symbol": symbol, "prose": prose})
+    match = (" OR " if loose else " AND ").join(f'"{term}"' for term in terms)
+    found = db.execute(RECALL_SQL, {"match": match, "version": version, "symbol": symbol, "prose": prose,
+                                    "name": name, "limit": limit})
     return [{"source": source, "version": version, "revision": revision, "line": line,
              "text": zlib.decompress(body).decode("utf-8").split("\n")[line - 1]}
             for source, version, revision, line, body in found]
@@ -168,7 +378,18 @@ def glob_case_alias(terms):
     return symbol, list(dict.fromkeys(expanded))
 
 
-def recall(db_path, version, query):
+def open_for_reading(db_path):
+    db = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        if 0 < catalog_format(db) < FORMAT:
+            raise sqlite3.DatabaseError("catalog uses an older format; run cold-memory upgrade")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def recall(db_path, version, query, *, name=None, limit=3):
     if len(query) > MAX_QUERY_CHARS:
         raise ValueError("query exceeds 250 characters")
     terms = re.findall(r"[^\W_]+", query)
@@ -178,19 +399,51 @@ def recall(db_path, version, query):
     symbol = initial[1].rsplit(".", 1)[-1].lower() if initial else ""
     rows = []
     if db_path.exists():
-        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
-            found = catalog_format(db)
-            if found == 1:
-                raise sqlite3.DatabaseError("catalog uses an older format; run cold-memory upgrade")
-            if not found:
+        with closing(open_for_reading(db_path)) as db:
+            if not catalog_format(db):
                 return {"status": "insufficient_evidence", "matches": []}
-            rows = recall_rows(db, version, terms, symbol)
+            rows = recall_rows(db, version, terms, symbol, name=name, limit=limit)
             alias = glob_case_alias(terms) if not rows else None
             if alias:
                 symbol, expanded = alias
-                rows = recall_rows(db, version, expanded, symbol, prose=False)
+                rows = recall_rows(db, version, expanded, symbol, prose=False, name=name, limit=limit)
     return {"status": "ok" if rows else "insufficient_evidence",
             "matches": rows}
+
+
+def search(db_path, query, *, collection=None, version=None, limit=5):
+    """Recall across any docs and versions, then fall back to lines sharing some of the words."""
+    terms = re.findall(r"[^\W_]+", query)[:16]
+    found = recall(db_path, version, " ".join(terms) if len(terms) == 16 else query, name=collection, limit=limit)
+    words = [term for term in terms if term.lower() not in COMMON_WORDS]
+    if found["matches"] or not words or not db_path.exists():
+        return found
+    with closing(open_for_reading(db_path)) as db:
+        rows = catalog_format(db) and recall_rows(db, version, words, "", name=collection, limit=limit, loose=True)
+    return {"status": "partial" if rows else "insufficient_evidence", "matches": rows or []}
+
+
+def holds(db_path, name):
+    if not db_path.exists():
+        return False
+    where, bounds = in_collection(name)
+    with closing(open_for_reading(db_path)) as db:
+        return bool(catalog_format(db) and db.execute(
+            f"SELECT 1 FROM document WHERE source = ? OR {where} LIMIT 1", (name, *bounds)).fetchone())
+
+
+def read_lines(db_path, source, version, start, count):
+    found = None
+    if db_path.exists():
+        with closing(open_for_reading(db_path)) as db:
+            found = catalog_format(db) and db.execute(
+                "SELECT revision, body FROM document WHERE source = ? AND version = ?", (source, version)).fetchone()
+    if not found:
+        return {"status": "insufficient_evidence", "lines": []}
+    lines = zlib.decompress(found[1]).decode("utf-8").split("\n")
+    return {"status": "ok", "source": source, "version": version, "revision": found[0], "total_lines": len(lines),
+            "lines": [{"line": number, "text": text}
+                      for number, text in enumerate(lines[start - 1:start - 1 + count], start)]}
 
 
 def validate_version(version):
@@ -236,6 +489,12 @@ def serve_stdio(db_path):
         print(json.dumps(response), flush=True)
 
 
+def sibling(module):
+    # Python's isolated mode leaves this file's folder off the import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    return importlib.import_module(module)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -246,6 +505,22 @@ def main():
     search = commands.add_parser("recall", help="return cited literal evidence, not a generated answer")
     search.add_argument("--version", required=True)
     search.add_argument("query")
+    folder = commands.add_parser("import-dir", help="make a named set of docs match a local folder")
+    folder.add_argument("--source", required=True, help="name for the docs, such as python")
+    folder.add_argument("--version", required=True)
+    folder.add_argument("path", type=Path)
+    fetch = commands.add_parser("fetch", help="download a complete set of docs from GitHub (uses the internet)")
+    fetch.add_argument("docs", help="a known name such as python, or any name together with --repo")
+    fetch.add_argument("--version", default="latest")
+    fetch.add_argument("--repo", help="GitHub owner/name")
+    fetch.add_argument("--path", help="docs folder inside the repository")
+    fetch.add_argument("--ref", help="branch, tag or commit")
+    pack = commands.add_parser("export", help="write a set of docs to a new, self-contained catalog file")
+    pack.add_argument("--source", required=True)
+    pack.add_argument("--version")
+    pack.add_argument("path", type=Path)
+    commands.add_parser("list", help="list the stored sets of docs")
+    commands.add_parser("serve-mcp", help="serve AI tools over MCP on standard input and output")
     commands.add_parser("upgrade", help="convert a catalog written by an older version")
     commands.add_parser("serve-stdio", help="serve read-only recall over local JSON lines")
     args = parser.parse_args()
@@ -264,14 +539,28 @@ def main():
                     converted = upgrade(db)
             print(json.dumps({"status": "upgraded" if converted else "current"}))
             return
-        validate_version(args.version)
-        if args.command == "import":
+        if args.command == "serve-mcp":
+            sibling("cold_memory_mcp").serve(db_path)
+            return
+        if args.command == "list":
+            print(json.dumps({"collections": list_collections(db_path)}, ensure_ascii=False))
+            return
+        if args.version is not None:
+            validate_version(args.version)
+        if args.command == "import-dir":
+            output = import_collection(db_path, args.source, args.version, folder_files(args.path),
+                                       lambda: str(args.path.absolute()))
+        elif args.command == "fetch":
+            output = sibling("cold_memory_fetch").run(db_path, args.docs, args.version, args.repo, args.path, args.ref)
+        elif args.command == "export":
+            output = export_collection(db_path, args.source, args.version, args.path)
+        elif args.command == "import":
             if not args.source.strip() or len(args.source) > 200:
                 raise ValueError("source needs 1–200 characters")
             output = import_source(db_path, args.source, args.version, args.path)
         else:
             output = recall(db_path, args.version, args.query)
-    except (OSError, ValueError, sqlite3.Error, zlib.error) as exc:
+    except (OSError, EOFError, ValueError, sqlite3.Error, zlib.error) as exc:
         parser.exit(1, f"cold-memory: {exc}\n")
     print(json.dumps(output, ensure_ascii=False))
 
