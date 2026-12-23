@@ -38,7 +38,7 @@ case "$tool $*" in
     out=
     while (( $# )); do [[ "$1" != -o ]] || out=$2; shift; done
     mkdir -p /tmp/fake-src/cold-memory-ref
-    cp -R /src/cold_memory*.py /src/scripts /src/demo /tmp/fake-src/cold-memory-ref/
+    cp -R /src/cold_memory*.py /src/dashboard /src/scripts /src/demo /tmp/fake-src/cold-memory-ref/
     tar -czf "$out" -C /tmp/fake-src cold-memory-ref ;;
   'pct create '*|'pct start '*) ;;
   'pct status '*) echo 'status: running' ;;

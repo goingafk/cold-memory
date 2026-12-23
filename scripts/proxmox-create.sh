@@ -7,7 +7,8 @@ usage() {
 Run as root in the Proxmox host shell:
   bash proxmox-create.sh                 ask for settings, show a summary, then create
   bash proxmox-create.sh --yes           no questions; use defaults and the variables below
-  bash proxmox-create.sh --update CTID   reinstall the CLI in an existing container, keeping its data
+  bash proxmox-create.sh --update CTID   update an existing container, keeping its data
+  bash proxmox-create.sh --update CTID --dashboard   also turn on the web dashboard
 
 Defaults can be set with environment variables:
   CM_CTID       container ID              (next free ID)
@@ -18,6 +19,7 @@ Defaults can be set with environment variables:
   CM_BRIDGE     network bridge            (the bridge this host uses for its own network)
   CM_IP         dhcp or IPv4/prefix       (dhcp)
   CM_GATEWAY    IPv4 gateway for a static address
+  CM_DASHBOARD  web dashboard, yes or no  (yes)
   CM_REF        full Cold Memory commit   (the commit pinned in this script)
 EOF
 }
@@ -44,10 +46,12 @@ trap finish EXIT
 
 assume_yes=0
 update_id=
+dashboard=
 while (( $# )); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --yes) assume_yes=1 ;;
+    --dashboard) dashboard=yes ;;
     --update) [[ "${2:-}" =~ ^[1-9][0-9]{2,8}$ ]] || fail '--update needs a container ID'; update_id=$2; shift ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -100,6 +104,12 @@ deploy() {
   ' check "$mount" "$source_dir" || fail 'the installed CLI did not pass its recall check'
 }
 
+enable_dashboard() {
+  [[ "$dashboard" == yes ]] || return 0
+  say 'Turning on the dashboard'
+  in_ct /usr/local/sbin/cold-memory-dashboard
+}
+
 (( EUID == 0 )) || fail 'run as root on the Proxmox host'
 for tool in pveversion pct pvesm pveam pvesh; do
   command -v "$tool" >/dev/null || fail "$tool not found; run on the Proxmox host"
@@ -116,6 +126,7 @@ if [[ -n "$update_id" ]]; then
   confirm "Update Cold Memory in container $ctid to ${ref:0:12}, keeping its data?"
   download
   deploy
+  enable_dashboard
   say "Container $ctid updated"
   exit 0
 fi
@@ -171,13 +182,17 @@ if [[ "$address" != dhcp ]]; then
   net+=",gw=$gateway"
 fi
 
+ask dashboard 'Web dashboard on port 8080, protected by a password (yes or no)' "${dashboard:-${CM_DASHBOARD:-yes}}"
+[[ "$dashboard" =~ ^(yes|no)$ ]] || fail "answer yes or no for the dashboard, not $dashboard"
+
 cat <<EOF
 
 About to create on $(hostname):
   Container   $ctid (cold-memory), unprivileged Debian 13, starts at boot
   Storage     $storage: $root_gib GiB system + $data_gib GiB data at $mount, $((free_kib / 1048576)) GiB free now
   Resources   $cores core(s), $memory MiB memory
-  Network     $bridge, $address; Cold Memory itself opens no port
+  Network     $bridge, $address
+  Dashboard   $dashboard
   Version     $ref
 EOF
 confirm 'Create it?'
@@ -206,11 +221,13 @@ for (( try = 1; ; try++ )); do
   sleep 2
 done
 deploy
+enable_dashboard
 
 cat <<EOF
 
 Cold Memory is ready in container $ctid.
   Open a shell   pct enter $ctid
   Use it         cold-memory --help
+  Dashboard      pct exec $ctid -- /usr/local/sbin/cold-memory-dashboard   (shows address and password)
   Update it      bash proxmox-create.sh --update $ctid
 EOF

@@ -1,13 +1,16 @@
 """A small MCP server on standard input and output, so any MCP-capable AI can use the catalog."""
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import time
 import zlib
 
 import cold_memory
+import cold_memory_activity as activity
 import cold_memory_fetch
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -86,6 +89,14 @@ def shorten(line):
 
 
 def search_docs(db_path, query, docs=None, version=None, limit=5):
+    start = time.monotonic()
+    found = find(db_path, query, docs, version, limit)
+    activity.add(db_path, "ai", "search", docs or "", version or "", found["status"], query,
+                 (time.monotonic() - start) * 1000)
+    return found
+
+
+def find(db_path, query, docs, version, limit):
     if docs and not cold_memory.holds(db_path, docs):
         return {"status": "docs_not_stored", "docs": docs, "matches": [],
                 "stored": sorted({item["name"] for item in cold_memory.list_collections(db_path)}),
@@ -116,7 +127,7 @@ def add_docs(db_path, docs, version="latest", repo=None, path=None, ref=None):
             command += [f"{flag}={value}"]
     # Its own session, so a long download outlives this connection.
     job = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                           text=True, start_new_session=True)
+                           text=True, start_new_session=True, env={**os.environ, "COLD_MEMORY_ACTOR": "ai"})
     try:
         _, error = job.communicate(timeout=WAIT_SECONDS)
     except subprocess.TimeoutExpired:

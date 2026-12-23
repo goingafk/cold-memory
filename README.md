@@ -1,6 +1,6 @@
 # Cold Memory
 
-A local library of complete documentation sets that any AI can search without the internet. Every result carries its source, version and line number. Searching never uses the network; downloading docs is a separate command. No model or web server is needed. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores a compressed copy of the text for citations, with line endings normalised, not a backup of the originals.
+A local library of complete documentation sets that any AI can search without the internet. Every result carries its source, version and line number. Searching never uses the network; downloading docs is a separate command. No model is needed, and the web dashboard is optional. This is a packaging and lexical-recall pilot, not the EIKC compiler, immutable archive, or a benchmark result. Keep the original source files separately; the catalog stores a compressed copy of the text for citations, with line endings normalised, not a backup of the originals.
 
 ## Complete docs, offline
 
@@ -18,6 +18,21 @@ cold-memory export --source python python-pack.sqlite3
 - `export` writes a self-contained catalog holding only the chosen docs. Put it in an empty data directory as `catalog.sqlite3` to use it elsewhere.
 - Unreal Engine docs are not on GitHub. Epic ships them inside the engine install; unpack `Engine/Documentation/Builds` and use `import-dir`.
 - Downloaded docs keep their own licences. Check them before sharing an export.
+
+## Dashboard
+
+A web page to see what is stored, add, edit, refresh, download and remove docs, and follow what happened. Each set is drawn as an ice core: taller holds more, and each layer is a folder.
+
+```bash
+pct exec CTID -- /usr/local/sbin/cold-memory-dashboard                  # turn on, or show the address and password
+pct exec CTID -- /usr/local/sbin/cold-memory-dashboard --new-password
+pct exec CTID -- /usr/local/sbin/cold-memory-dashboard --off
+```
+
+- Docs downloaded from GitHub are refreshed every 7 days while the dashboard is running. Change or stop this for each set.
+- The activity list shows changes made by you, by an AI and by the schedule. It also lists what AIs searched for and did not find. Search text is kept in `activity.sqlite3` on the data volume, limited to the latest 5,000 events.
+- The page needs a password, but the connection is plain HTTP. Use it on a network you trust, or through a VPN or an HTTPS proxy. Do not forward its port to the internet.
+- Anywhere else, run `cold-memory serve-dashboard --password-file FILE`. It listens on `127.0.0.1:8080` unless told otherwise.
 
 ## Connect an AI (MCP)
 
@@ -66,7 +81,7 @@ It asks for the container ID, storage pool, data size, CPU, memory and network, 
 bash scripts/install-ct.sh
 ```
 
-If Python is absent, re-run with `--install-deps` to get Debian's Python from its package repositories. The script refuses to run on the Proxmox host or without the dedicated mount. It installs the CLI in `/usr/local`, creates a local service account, and does not start a daemon or listener. SSH access is off until you run `cold-memory-allow-key`. Run these demo commands as guest root from a checkout readable by the service account (for example `/opt/cold-memory-src`, not under `/root`):
+If Python is absent, re-run with `--install-deps` to get Debian's Python from its package repositories. The script refuses to run on the Proxmox host or without the dedicated mount. It installs the CLI in `/usr/local`, creates a local service account, and does not start a daemon or listener. SSH access is off until you run `cold-memory-allow-key`, and the dashboard until you run `cold-memory-dashboard`. The Proxmox script offers to turn the dashboard on. Run these demo commands as guest root from a checkout readable by the service account (for example `/opt/cold-memory-src`, not under `/root`):
 
 ```bash
 cold-memory import --source workspace --version 1 "$PWD/demo/workspace-v1.txt"
@@ -129,7 +144,7 @@ For a native CT install, the equivalent command is `cold-memory serve-stdio`. Fo
 A native run requires Python with SQLite 3.35 or newer and FTS5 enabled. The Docker and Debian installer smoke tests exercise the supported runtime paths.
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -t . -v
 python3 tests/deploy_smoke.py
 ```
 

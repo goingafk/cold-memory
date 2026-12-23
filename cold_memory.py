@@ -21,6 +21,8 @@ MAX_LINE_CHARS = 1000
 # Folder and repository imports meet long one-line paragraphs and generated references.
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_FILE_LINE_CHARS = 10_000
+# How often the dashboard downloads a set again, unless changed there. 0 means never.
+REFRESH_DAYS = 7
 MAX_COLLECTION_BYTES = 2 * 1024 ** 3
 TEXT_SUFFIXES = {".txt", ".md", ".mdx", ".markdown", ".rst", ".adoc"}
 HTML_SUFFIXES = {".html", ".htm"}
@@ -39,7 +41,9 @@ SCHEMA = (
 )
 COLLECTIONS = """CREATE TABLE collection (
     name TEXT, version TEXT, origin TEXT NOT NULL, imported_at TEXT NOT NULL,
+    repo TEXT, path TEXT, ref TEXT, refresh_days INTEGER NOT NULL,
     PRIMARY KEY (name, version)) WITHOUT ROWID"""
+COLLECTION_NAME = r"[A-Za-z0-9][\w.-]{0,79}"
 # Left out of a loose search, where one shared word is enough to match a line.
 COMMON_WORDS = set("a an and are as at be by can do does for from how i in is it my of on or should "
                    "that the this to use what when where which why with you".split())
@@ -116,6 +120,14 @@ def remove_document(db, source, version):
     db.execute("DELETE FROM document WHERE id = ?", (found[0],))
 
 
+def show_as_set(db, source, version):
+    """Give a document imported on its own, such as python/pathlib, a place in the list of docs."""
+    name, slash, _ = source.partition("/")
+    if slash and re.fullmatch(COLLECTION_NAME, name):
+        db.execute("INSERT OR IGNORE INTO collection VALUES (?, ?, 'files imported one at a time', ?, NULL, NULL, NULL, 0)",
+                   (name, version, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+
+
 def upgrade(db):
     """Create the current format, or convert an older catalog. Return whether one was converted."""
     if catalog_format(db) == FORMAT:
@@ -138,6 +150,8 @@ def upgrade(db):
                 body = "\n".join(texts.get(number, "") for number in range(1, max(texts) + 1))
                 add_document(db, source, version, revision, body)
             db.execute("DROP TABLE evidence_v1")
+        for source, version in db.execute("SELECT source, version FROM document").fetchall():
+            show_as_set(db, source, version)
         db.execute(f"PRAGMA user_version = {FORMAT}")
     if found == 1:
         db.execute("VACUUM")
@@ -160,6 +174,7 @@ def import_source(db_path, source, version, path):
             db.execute("BEGIN IMMEDIATE")
             remove_document(db, source, version)
             add_document(db, source, version, revision, body)
+            show_as_set(db, source, version)
     return {"status": "imported", "revision": revision, "lines": len(lines)}
 
 
@@ -263,7 +278,7 @@ def open_for_import(db_path):
 
 
 def validate_collection(name):
-    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,79}", name):
+    if not re.fullmatch(COLLECTION_NAME, name):
         raise ValueError("a docs name needs 1-80 letters, digits, dots, dashes or underscores")
 
 
@@ -271,8 +286,11 @@ def in_collection(name):
     return "(source >= ? AND source < ?)", (name + "/", name + "0")
 
 
-def import_collection(db_path, name, version, files, origin):
-    """Make name/version match files exactly, in one transaction. origin is called at the end."""
+def import_collection(db_path, name, version, files, origin, remote=(None, None, None)):
+    """Make name/version match files exactly, in one transaction. origin is called at the end.
+
+    remote is the repository, folder and ref to refresh from, if there is one.
+    """
     validate_collection(name)
     validate_version(version)
     counts, skipped, total = dict.fromkeys(("added", "updated", "unchanged", "removed"), 0), [], 0
@@ -308,8 +326,11 @@ def import_collection(db_path, name, version, files, origin):
         for source in stale.keys() - seen:
             remove_document(db, source, version)
             counts["removed"] += 1
-        db.execute("INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?)",
-                   (name, version, origin(), datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        kept = db.execute("SELECT refresh_days FROM collection WHERE name = ? AND version = ? AND repo IS NOT NULL",
+                          (name, version)).fetchone()
+        days = (kept[0] if kept else REFRESH_DAYS) if remote[0] else 0
+        db.execute("INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (name, version, origin(), datetime.now(timezone.utc).isoformat(timespec="seconds"), *remote, days))
     return {"status": "imported", "docs": name, "version": version, **counts,
             "skipped_count": len(skipped), "skipped": skipped[:50]}
 
@@ -320,12 +341,64 @@ def list_collections(db_path):
     with closing(open_for_reading(db_path)) as db:
         if not catalog_format(db):
             return []
-        found = db.execute("SELECT name, version, origin, imported_at FROM collection").fetchall()
+        found = db.execute("SELECT name, version, origin, imported_at, repo, path, ref, refresh_days "
+                           "FROM collection").fetchall()
         where = in_collection("")[0]
         return [{"name": name, "version": version, "origin": origin, "imported_at": when,
+                 "repo": repo, "path": path, "ref": ref, "refresh_days": days,
                  "files": db.execute(f"SELECT count(*) FROM document WHERE {where} AND version = ?",
                                      (*in_collection(name)[1], version)).fetchone()[0]}
-                for name, version, origin, when in found]
+                for name, version, origin, when, repo, path, ref, days in found]
+
+
+def remove_collection(db_path, name, version):
+    where, bounds = in_collection(name)
+    with closing(open_for_import(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        sources = db.execute(f"SELECT source FROM document WHERE {where} AND version = ?", (*bounds, version)).fetchall()
+        known = db.execute("DELETE FROM collection WHERE name = ? AND version = ?", (name, version)).rowcount
+        if not sources and not known:
+            raise ValueError(f"{name} {version} is not stored")
+        for source, in sources:
+            remove_document(db, source, version)
+    return {"status": "removed", "docs": name, "version": version, "files": len(sources)}
+
+
+def edit_collection(db_path, name, version, new_name, new_version, refresh_days):
+    """Rename a set of docs, change its version label or its refresh interval. The text is untouched."""
+    validate_collection(new_name)
+    validate_version(new_version)
+    if type(refresh_days) is not int or not 0 <= refresh_days <= 365:
+        raise ValueError("refresh days must be a whole number from 0 to 365")
+    where, bounds = in_collection(name)
+    with closing(open_for_import(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM collection WHERE name = ? AND version = ?", (name, version)).fetchone():
+            raise ValueError(f"{name} {version} is not stored")
+        if (new_name, new_version) != (name, version):
+            other, limits = in_collection(new_name)
+            if db.execute("SELECT 1 FROM collection WHERE name = ? AND version = ?", (new_name, new_version)).fetchone() \
+                    or db.execute(f"SELECT 1 FROM document WHERE {other} AND version = ? LIMIT 1",
+                                  (*limits, new_version)).fetchone():
+                raise ValueError(f"{new_name} {new_version} already exists")
+            db.execute(f"UPDATE document SET source = ? || substr(source, ?), version = ? WHERE {where} AND version = ?",
+                       (new_name, len(name) + 1, new_version, *bounds, version))
+        db.execute("UPDATE collection SET name = ?, version = ?, refresh_days = CASE WHEN repo IS NULL THEN 0 ELSE ? END "
+                   "WHERE name = ? AND version = ?", (new_name, new_version, refresh_days, name, version))
+    return {"status": "saved", "docs": new_name, "version": new_version}
+
+
+def list_files(db_path, name, version):
+    """Return (path inside the docs, compressed size) for every file of a set."""
+    if not db_path.exists():
+        return []
+    where, bounds = in_collection(name)
+    with closing(open_for_reading(db_path)) as db:
+        if not catalog_format(db):
+            return []
+        return [(source[len(name) + 1:], size) for source, size in db.execute(
+            f"SELECT source, length(body) FROM document WHERE {where} AND version = ? ORDER BY source",
+            (*bounds, version))]
 
 
 def export_collection(db_path, name, version, target):
@@ -345,7 +418,7 @@ def export_collection(db_path, name, version, target):
                         "AND (? IS NULL OR version = ?)", (*bounds, version, version)):
                     add_document(pack, source, held, revision, zlib.decompress(body).decode("utf-8"))
                     files += 1
-                pack.executemany("INSERT INTO collection VALUES (?, ?, ?, ?)", db.execute(
+                pack.executemany("INSERT INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?)", db.execute(
                     "SELECT * FROM collection WHERE name = ? AND (? IS NULL OR version = ?)",
                     (name, version, version)).fetchall())
             if not files:
@@ -519,6 +592,13 @@ def main():
     pack.add_argument("--source", required=True)
     pack.add_argument("--version")
     pack.add_argument("path", type=Path)
+    remove = commands.add_parser("remove", help="delete a stored set of docs")
+    remove.add_argument("--source", required=True)
+    remove.add_argument("--version", required=True)
+    board = commands.add_parser("serve-dashboard", help="serve the web dashboard, protected by a password file")
+    board.add_argument("--listen", default="127.0.0.1")
+    board.add_argument("--port", type=int, default=8080)
+    board.add_argument("--password-file", type=Path, required=True)
     commands.add_parser("list", help="list the stored sets of docs")
     commands.add_parser("serve-mcp", help="serve AI tools over MCP on standard input and output")
     commands.add_parser("upgrade", help="convert a catalog written by an older version")
@@ -542,14 +622,23 @@ def main():
         if args.command == "serve-mcp":
             sibling("cold_memory_mcp").serve(db_path)
             return
+        if args.command == "serve-dashboard":
+            sibling("cold_memory_dashboard").serve(db_path, args.listen, args.port, args.password_file)
+            return
         if args.command == "list":
             print(json.dumps({"collections": list_collections(db_path)}, ensure_ascii=False))
             return
         if args.version is not None:
             validate_version(args.version)
         if args.command == "import-dir":
-            output = import_collection(db_path, args.source, args.version, folder_files(args.path),
-                                       lambda: str(args.path.absolute()))
+            output = sibling("cold_memory_activity").record(
+                db_path, "command line", "import", args.source, args.version,
+                lambda: import_collection(db_path, args.source, args.version, folder_files(args.path),
+                                          lambda: str(args.path.absolute())))
+        elif args.command == "remove":
+            output = sibling("cold_memory_activity").record(
+                db_path, "command line", "remove", args.source, args.version,
+                lambda: remove_collection(db_path, args.source, args.version))
         elif args.command == "fetch":
             output = sibling("cold_memory_fetch").run(db_path, args.docs, args.version, args.repo, args.path, args.ref)
         elif args.command == "export":

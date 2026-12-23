@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cold Memory</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="signin" hidden>
+  <form id="signin-form">
+    <h1>Cold Memory</h1>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="primary">Sign in</button>
+    <p id="signin-error" role="alert"></p>
+    <p class="quiet">The password was shown when the dashboard was turned on. It is also in
+      /etc/cold-memory/dashboard-password on the machine running Cold Memory.</p>
+  </form>
+</main>
+<div id="app" hidden>
+  <header>
+    <h1>Cold Memory</h1>
+    <form id="search" role="search">
+      <input id="search-text" type="search" aria-label="Search stored docs" placeholder="Search stored docs, for example ListView.builder">
+      <button>Search</button>
+    </form>
+    <button id="signout" class="plain">Sign out</button>
+  </header>
+  <main>
+    <section id="results" aria-label="Search results" hidden></section>
+    <section id="vault" aria-label="Stored docs">
+      <div id="rack"></div>
+      <div id="floor"><span id="storage"></span><span id="legend">Each core is one set of docs. Taller holds more; each layer is a folder.</span></div>
+    </section>
+    <section id="jobs" aria-live="polite" hidden></section>
+    <section id="detail" aria-label="Selected docs" hidden></section>
+    <div id="lower">
+      <section><h2>Activity</h2><ol id="activity"></ol></section>
+      <section><h2>Asked for, not found</h2><p id="search-count" class="quiet"></p><ul id="missing"></ul></section>
+    </div>
+  </main>
+</div>
+<dialog id="add-dialog" aria-labelledby="add-title">
+  <form id="add-form">
+    <h2 id="add-title">Add docs</h2>
+    <fieldset id="add-kind"><legend>Where are they?</legend>
+      <label><input type="radio" name="kind" value="known" checked> Ready to download</label>
+      <label><input type="radio" name="kind" value="repo"> Another GitHub repository</label>
+      <label><input type="radio" name="kind" value="files"> Files on this computer</label>
+    </fieldset>
+    <div data-kind="known"><label for="add-known">Docs</label><select id="add-known"></select></div>
+    <div data-kind="repo files"><label for="add-name">Name</label><input id="add-name" placeholder="kit" maxlength="80"></div>
+    <div data-kind="repo"><label for="add-repo">Repository</label><input id="add-repo" placeholder="owner/name"></div>
+    <div data-kind="repo"><label for="add-path">Docs folder (optional)</label><input id="add-path" placeholder="docs"></div>
+    <div data-kind="repo"><label for="add-ref">Branch or tag (optional)</label><input id="add-ref" placeholder="main"></div>
+    <div data-kind="files"><label for="add-folder">Choose a folder</label><input id="add-folder" type="file" webkitdirectory></div>
+    <div data-kind="files"><label for="add-files">Or choose files</label><input id="add-files" type="file" multiple accept=".txt,.md,.mdx,.markdown,.rst,.adoc,.html,.htm"></div>
+    <div><label for="add-version">Version</label><input id="add-version" value="latest" maxlength="120"></div>
+    <p id="add-note" class="quiet"></p>
+    <p id="add-error" role="alert"></p>
+    <div class="actions"><button class="primary" id="add-submit">Add docs</button><button type="button" class="plain" data-close>Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="remove-dialog" aria-labelledby="remove-title">
+  <h2 id="remove-title"></h2>
+  <p id="remove-text"></p>
+  <div class="actions"><button class="danger" id="remove-confirm">Remove docs</button><button class="plain" data-close>Keep them</button></div>
+</dialog>
+<dialog id="reader" aria-labelledby="reader-title">
+  <div id="reader-head"><h2 id="reader-title"></h2><button class="plain" data-close>Close</button></div>
+  <div id="reader-text" tabindex="0"></div>
+</dialog>
+<p id="notice" role="status"></p>
+<script src="/app.js"></script>
+</body>
+</html>

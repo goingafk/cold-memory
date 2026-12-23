@@ -162,9 +162,9 @@ def proxmox_smoke():
         for change in ("pct create", "pct push", "pct start", "pveam download"):
             assert change not in output, output
 
-    # Answers: container ID, pool, data GiB, cores, memory, bridge, address, confirm.
+    # Answers: container ID, pool, data GiB, cores, memory, bridge, address, dashboard, confirm.
     output = host("bash $run >&2; cat $FAKE_LOG; echo ---; ls -A /srv/cold-memory/store; echo ---; "
-                  "cold-memory recall --version 2 'blue flag'", data="\ntank\n186\n\n\n\n\ny\n")
+                  "cold-memory recall --version 2 'blue flag'", data="\ntank\n186\n\n\n\n\n\ny\n")
     log, store, recall = output.split("---\n")
     create, = [line for line in log.splitlines() if line.startswith("pct create")]
     for expected in ("pct create 120 local:vztmpl/debian-13-standard_13.10-1_amd64.tar.zst", "--unprivileged 1",
@@ -175,7 +175,7 @@ def proxmox_smoke():
     assert json.loads(recall)["status"] == "insufficient_evidence", recall
     print("PASS: Proxmox script creates the container, runs the real installer and leaves the catalog empty")
 
-    rejected("cancelled", args="", data="\ntank\n\n\n\n\n\n\n")
+    rejected("cancelled", args="", data="\ntank\n\n\n\n\n\n\n\n")
     rejected("cancelled", args="", data="")
     rejected("set CM_STORAGE")
     rejected("not an active container storage", CM_STORAGE="offline")
@@ -186,6 +186,7 @@ def proxmox_smoke():
     rejected("bridge vmbr9 does not exist", CM_STORAGE="tank", CM_BRIDGE="vmbr9")
     rejected("invalid address", CM_STORAGE="tank", CM_IP="192.168.1.5")
     rejected("invalid gateway", CM_STORAGE="tank", CM_IP="192.168.1.5/24")
+    rejected("answer yes or no", CM_STORAGE="tank", CM_DASHBOARD="maybe")
     rejected("full 40-character commit", CM_STORAGE="tank", CM_REF="main")
     rejected("amd64", CM_STORAGE="tank", FAKE_ARCH="arm64")
     rejected("run on the Proxmox host", pve=False)
@@ -195,6 +196,16 @@ def proxmox_smoke():
     single = host("bash $run --yes >&2; grep 'pct create' $FAKE_LOG", FAKE_ONE_POOL="1", FAKE_ROUTE_DEV="eno1",
                   CM_IP="192.168.1.5/24", CM_GATEWAY="192.168.1.1")
     assert "--mp0 local-lvm:8,mp=" in single and "bridge=vmbr0,ip=192.168.1.5/24,gw=192.168.1.1" in single, single
+    for choice, expected in (("yes", "yes"), ("no", "no")):
+        found = host("bash $run --yes >&2; if test -s /etc/cold-memory/dashboard-password; then echo yes; else echo no; fi",
+                     CM_STORAGE="tank", CM_DASHBOARD=choice)
+        assert found.strip() == expected, found
+    host("bash $run --yes >&2; bash $run --update 120 --yes --dashboard >&2; "
+         "test \"$(stat -c '%U:%G %a' /etc/cold-memory/dashboard-password)\" = 'root:cold-memory 640'; "
+         "runuser -u cold-memory -- cold-memory serve-dashboard --password-file /etc/cold-memory/dashboard-password & "
+         "for i in 1 2 3 4 5 6 7 8 9; do /bin/sleep 1; "
+         "if python3 -c \"import urllib.request as u; assert b'Cold Memory' in u.urlopen('http://127.0.0.1:8080').read()\"; "
+         "then exit 0; fi; done; exit 1", CM_STORAGE="tank", CM_DASHBOARD="no")
     for fake in ("FAKE_NO_NET", "FAKE_INSTALL_FAIL"):
         host("bash $run --yes", error="Container 120 was left in place", CM_STORAGE="tank", **{fake: "1"})
     output = host("bash $run --yes >&2; "

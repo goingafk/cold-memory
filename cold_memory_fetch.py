@@ -1,8 +1,8 @@
 """Download complete documentation sets from GitHub. The only part that uses the internet."""
 
 from contextlib import closing
-import fcntl
 import json
+import os
 import re
 import shutil
 import ssl
@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import cold_memory
+import cold_memory_activity as activity
 
 # name: (repository, docs folder, ref for "latest", whether a version is also a branch name)
 KNOWN = {
@@ -81,7 +82,8 @@ def fetch(db_path, docs, version, repo=None, path=None, ref=None, opener=open_ur
                 commit = archive.pax_headers.get("comment", ref)
                 return f"https://github.com/{repo}/tree/{commit}" + (f"/{folder}" if folder else "")
 
-            return cold_memory.import_collection(db_path, docs, version, archive_files(archive, folder), origin)
+            return cold_memory.import_collection(db_path, docs, version, archive_files(archive, folder), origin,
+                                                 (repo, folder, ref))
     except tarfile.TarError as exc:
         raise OSError(f"the download was incomplete or damaged: {exc}") from exc
 
@@ -95,21 +97,24 @@ def last_download(db_path):
     try:
         state = json.loads(status_path(db_path).read_text("utf-8"))
         if state["status"] == "downloading":
-            with (db_path.parent / "fetch.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            state["status"] = "interrupted"
-        return state
-    except BlockingIOError:
+            try:
+                with activity.one_change_at_a_time(db_path):
+                    state["status"] = "interrupted"
+            except ValueError:
+                pass
         return state
     except (OSError, ValueError, KeyError):
         return None
 
 
-def run(db_path, docs, version, repo=None, path=None, ref=None):
+def run(db_path, docs, version, repo=None, path=None, ref=None, wait=False, actor=None):
     """Fetch, one download at a time, recording the state for other processes."""
     resolve(docs, version, repo, path, ref)
-    if shutil.disk_usage(db_path.parent).free < MIN_FREE_BYTES:
-        raise ValueError("less than 2 GiB free on the data volume; nothing was downloaded")
+
+    def download():
+        if shutil.disk_usage(db_path.parent).free < MIN_FREE_BYTES:
+            raise ValueError("less than 2 GiB free on the data volume; nothing was downloaded")
+        return fetch(db_path, docs, version, repo, path, ref)
 
     def record(status, **detail):
         target = status_path(db_path)
@@ -117,14 +122,13 @@ def run(db_path, docs, version, repo=None, path=None, ref=None):
         partial.write_text(json.dumps({"docs": docs, "version": version, "status": status, **detail}), "utf-8")
         partial.replace(target)
 
-    with (db_path.parent / "fetch.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("another download is running; try again when it has finished") from None
+    actor = actor or os.environ.get("COLD_MEMORY_ACTOR") or "command line"
+    with activity.one_change_at_a_time(db_path, wait):
+        stored = {(item["name"], item["version"]) for item in cold_memory.list_collections(db_path)}
+        action = "refresh" if (docs, version) in stored else "add"
         record("downloading")
         try:
-            result = fetch(db_path, docs, version, repo, path, ref)
+            result = activity.record(db_path, actor, action, docs, version, download)
         except BaseException as exc:
             record("failed", error=str(exc) or type(exc).__name__)
             raise
