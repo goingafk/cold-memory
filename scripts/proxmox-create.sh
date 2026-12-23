@@ -15,7 +15,7 @@ Defaults can be set with environment variables:
   CM_DATA_GIB   data volume size in GiB   (8; use 186 for just under 200 GB)
   CM_CORES      CPU cores                 (1)
   CM_MEMORY     memory in MiB             (512)
-  CM_BRIDGE     network bridge            (vmbr0)
+  CM_BRIDGE     network bridge            (the bridge this host uses for its own network)
   CM_IP         dhcp or IPv4/prefix       (dhcp)
   CM_GATEWAY    IPv4 gateway for a static address
   CM_REF        full Cold Memory commit   (the commit pinned in this script)
@@ -128,6 +128,18 @@ if grep -qx local <<<"$template_pools"; then template_pool=local; else template_
 
 storage_default=${CM_STORAGE:-}
 if [[ -z "$storage_default" && "$pools" != *$'\n'* ]]; then storage_default=${pools%% *}; fi
+# Prefer the bridge that carries the host's own default route; otherwise the first one that is not a firewall helper.
+bridge_default=${CM_BRIDGE:-}
+if [[ -z "$bridge_default" ]]; then
+  bridges=$(ip -o link show type bridge | awk -F': ' '$2 !~ /^fwbr/ {sub(/@.*/, "", $2); print $2}')
+  route_dev=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+  if [[ "$route_dev" =~ ^vmbr[0-9]+$ ]] || grep -qxF -- "$route_dev" <<<"$bridges"; then
+    bridge_default=$route_dev
+  else
+    bridge_default=${bridges%%$'\n'*}
+  fi
+fi
+echo "Host: $(hostname)"
 echo 'Container storage:'
 awk '{printf "  %-20s %d GiB free\n", $1, $2 / 1048576}' <<<"$pools"
 
@@ -146,8 +158,9 @@ ask cores 'CPU cores' "${CM_CORES:-1}"
 number "$cores" 1 512 'core count'
 ask memory 'Memory in MiB' "${CM_MEMORY:-512}"
 number "$memory" 256 1048576 'memory size'
-ask bridge 'Network bridge' "${CM_BRIDGE:-vmbr0}"
+ask bridge 'Network bridge' "$bridge_default"
 [[ "$bridge" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,14}$ ]] || fail "invalid bridge: $bridge"
+ip link show dev "$bridge" >/dev/null 2>&1 || fail "bridge $bridge does not exist on this host"
 ask address 'IPv4 address (dhcp, or address/prefix)' "${CM_IP:-dhcp}"
 net="name=eth0,bridge=$bridge,ip=$address"
 if [[ "$address" != dhcp ]]; then
@@ -160,7 +173,7 @@ fi
 
 cat <<EOF
 
-About to create:
+About to create on $(hostname):
   Container   $ctid (cold-memory), unprivileged Debian 13, starts at boot
   Storage     $storage: $root_gib GiB system + $data_gib GiB data at $mount, $((free_kib / 1048576)) GiB free now
   Resources   $cores core(s), $memory MiB memory

@@ -114,7 +114,7 @@ def guest_deps_smoke():
 def proxmox_smoke():
     """Run the host script against fake Proxmox tools; the in-guest installer is the real one."""
     def host(script, pve=True, error=None, data=None, **fake):
-        tools = "pct pvesm pvesh pveam curl dpkg sleep" + (" pveversion" if pve else "")
+        tools = "pct pvesm pvesh pveam curl dpkg sleep ip" + (" pveversion" if pve else "")
         setup = (f"mkdir /fake; for t in {tools}; do ln -s /src/tests/fake_pve.sh /fake/$t; done; "
                  "export PATH=/fake:$PATH FAKE_LOG=/tmp/log; touch $FAKE_LOG; run=/src/scripts/proxmox-create.sh; ")
         env = [part for key, value in fake.items() for part in ("-e", f"{key}={value}")]
@@ -135,7 +135,7 @@ def proxmox_smoke():
     create, = [line for line in log.splitlines() if line.startswith("pct create")]
     for expected in ("pct create 120 local:vztmpl/debian-13-standard_13.10-1_amd64.tar.zst", "--unprivileged 1",
                      "--rootfs tank:4", "--mp0 tank:186,mp=/srv/cold-memory,backup=1",
-                     "--net0 name=eth0,bridge=vmbr0,ip=dhcp"):
+                     "--net0 name=eth0,bridge=vmbr1,ip=dhcp"):
         assert expected in create, create
     assert store == "", store
     assert json.loads(recall)["status"] == "insufficient_evidence", recall
@@ -149,6 +149,7 @@ def proxmox_smoke():
     rejected("ID 100 is already in use", CM_STORAGE="tank", CM_CTID="100")
     rejected("invalid data size", CM_STORAGE="tank", CM_DATA_GIB="8,ro=1")
     rejected("invalid bridge", CM_STORAGE="tank", CM_BRIDGE="vmbr0,firewall=0")
+    rejected("bridge vmbr9 does not exist", CM_STORAGE="tank", CM_BRIDGE="vmbr9")
     rejected("invalid address", CM_STORAGE="tank", CM_IP="192.168.1.5")
     rejected("invalid gateway", CM_STORAGE="tank", CM_IP="192.168.1.5/24")
     rejected("full 40-character commit", CM_STORAGE="tank", CM_REF="main")
@@ -157,9 +158,9 @@ def proxmox_smoke():
     rejected("Cold Memory is not installed in container 120", args="--update 120 --yes")
     print("PASS: Proxmox script rejects bad input, missing space and a declined prompt before changing anything")
 
-    single = host("bash $run --yes >&2; grep 'pct create' $FAKE_LOG", FAKE_ONE_POOL="1",
+    single = host("bash $run --yes >&2; grep 'pct create' $FAKE_LOG", FAKE_ONE_POOL="1", FAKE_ROUTE_DEV="eno1",
                   CM_IP="192.168.1.5/24", CM_GATEWAY="192.168.1.1")
-    assert "--mp0 local-lvm:8,mp=" in single and "ip=192.168.1.5/24,gw=192.168.1.1" in single, single
+    assert "--mp0 local-lvm:8,mp=" in single and "bridge=vmbr0,ip=192.168.1.5/24,gw=192.168.1.1" in single, single
     for fake in ("FAKE_NO_NET", "FAKE_INSTALL_FAIL"):
         host("bash $run --yes", error="Container 120 was left in place", CM_STORAGE="tank", **{fake: "1"})
     output = host("bash $run --yes >&2; "

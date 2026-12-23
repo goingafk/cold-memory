@@ -8,6 +8,13 @@ case "$tool $*" in
   pveversion*) echo 'pve-manager/9.1.1/fake (running kernel: fake)' ;;
   dpkg*) echo "${FAKE_ARCH:-amd64}" ;;
   sleep*) ;;
+  'ip -4 route show default') echo "default via 192.168.1.1 dev ${FAKE_ROUTE_DEV:-vmbr1} proto kernel onlink" ;;
+  'ip -o link show type bridge')
+    echo '5: fwbr101i0: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP'
+    echo '6: vmbr0: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP'
+    echo '7: vmbr1: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP' ;;
+  'ip link show dev vmbr0'|'ip link show dev vmbr1') ;;
+  'ip link show dev '*) exit 1 ;;
   'pvesh get /cluster/nextid --vmid 100') echo 'VM 100 already exists' >&2; exit 2 ;;
   'pvesh get /cluster/nextid --vmid '*) echo "${!#}" ;;
   'pvesh get /cluster/nextid') echo 120 ;;
