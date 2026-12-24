@@ -30,7 +30,10 @@ MAX_QUERY_CHARS = 250
 MAX_REQUEST_BYTES = 4096
 # Each document's text is stored once, compressed. The search index holds no copy of
 # it: an index row is the document number followed by LINE_BITS bits of line number.
-FORMAT = 3
+# A section row uses its first line. Removing a row needs the exact text it was made from,
+# so a change to split_sections needs a new FORMAT.
+FORMAT = 4
+OLDEST_PACK = 3
 LINE_BITS = 21
 SCHEMA = (
     """CREATE TABLE document (
@@ -39,6 +42,14 @@ SCHEMA = (
     "CREATE TABLE declaration (symbol TEXT, id INTEGER, PRIMARY KEY (symbol, id)) WITHOUT ROWID",
     "CREATE VIRTUAL TABLE evidence USING fts5(text, content='')",
 )
+SECTIONS = "CREATE VIRTUAL TABLE section USING fts5(page, title, text, content='', tokenize='porter unicode61')"
+MAX_SECTION_LINES = 80
+MARKED_HEADING = re.compile(r"(?:#{1,6}|={1,6})\s+(\S.*)")
+UNDERLINE = re.compile(r"([=\-~^\"*#+`:.'])\1{2,}\s*")
+FENCE = re.compile(r"\s*(```|~~~)")
+FRONT_TITLE = re.compile(r"title:\s*(\S.*)")
+DIRECTIVE = re.compile(r"\.\. (?:py:)?(?:function|class|method|classmethod|staticmethod|module|attribute|data|"
+                       r"decorator|exception)::\s*(\S.*)")
 COLLECTIONS = """CREATE TABLE collection (
     name TEXT, version TEXT, origin TEXT NOT NULL, imported_at TEXT NOT NULL,
     repo TEXT, path TEXT, ref TEXT, refresh_days INTEGER NOT NULL,
@@ -90,6 +101,49 @@ def index_rows(document, lines):
     return [(document << LINE_BITS | number, text) for number, text in lines]
 
 
+def split_sections(source, body):
+    """Return the page's title and its sections as (first line, title, text), in order."""
+    name = source.split("/", 1)[-1]
+    lines, found, page = body.split("\n"), [], None
+    start, title, fenced = 1, name, False
+
+    def close(end):
+        first, last = start, end
+        while first <= last and not lines[first - 1].strip():
+            first += 1
+        while last >= first and not lines[last - 1].strip():
+            last -= 1
+        if first <= last:
+            found.append((first, title, "\n".join(lines[first - 1:last])))
+
+    for number, line in enumerate(lines, 1):
+        heading, begins = None, number
+        if FENCE.match(line):
+            fenced = not fenced
+        elif not fenced:
+            above = lines[number - 2].strip() if number > 1 else ""
+            if match := MARKED_HEADING.fullmatch(line) or DIRECTIVE.fullmatch(line):
+                heading = match[1]
+            elif number < 8 and (match := FRONT_TITLE.fullmatch(line)):
+                heading = match[1].strip(" '\"")
+            elif UNDERLINE.fullmatch(line) and above and not UNDERLINE.fullmatch(above) \
+                    and len(line.strip()) >= len(above) * 0.8:
+                heading, begins = above, number - 1
+        if heading or number - start >= MAX_SECTION_LINES:
+            close(begins - 1)
+            start = begins
+            if heading:
+                title = heading.strip()[:300]
+                page = page or title
+    close(len(lines))
+    return f"{page or ''} {re.sub(r'[/_.-]+', ' ', name)}".strip(), found
+
+
+def section_rows(document, source, body):
+    page, found = split_sections(source, body)
+    return [(document << LINE_BITS | start, page, title, text) for start, title, text in found]
+
+
 def declared_symbols(rows):
     return [(match[1].rsplit(".", 1)[-1].lower(), row)
             for row, text in rows if (match := API_DIRECTIVE.match(text))]
@@ -106,6 +160,8 @@ def add_document(db, source, version, revision, body):
     rows = index_rows(document, numbered_lines(body))
     db.executemany("INSERT INTO evidence (rowid, text) VALUES (?, ?)", rows)
     db.executemany("INSERT INTO declaration VALUES (?, ?)", declared_symbols(rows))
+    db.executemany("INSERT INTO section (rowid, page, title, text) VALUES (?, ?, ?, ?)",
+                   section_rows(document, source, body))
 
 
 def remove_document(db, source, version):
@@ -113,10 +169,13 @@ def remove_document(db, source, version):
                        (source, version)).fetchone()
     if not found:
         return
-    rows = index_rows(found[0], numbered_lines(zlib.decompress(found[1]).decode("utf-8")))
+    body = zlib.decompress(found[1]).decode("utf-8")
+    rows = index_rows(found[0], numbered_lines(body))
     # An index without its own copy of the text needs that text to remove an entry.
     db.executemany("INSERT INTO evidence (evidence, rowid, text) VALUES ('delete', ?, ?)", rows)
     db.executemany("DELETE FROM declaration WHERE symbol = ? AND id = ?", declared_symbols(rows))
+    db.executemany("INSERT INTO section (section, rowid, page, title, text) VALUES ('delete', ?, ?, ?, ?)",
+                   section_rows(found[0], source, body))
     db.execute("DELETE FROM document WHERE id = ?", (found[0],))
 
 
@@ -141,7 +200,14 @@ def upgrade(db):
             db.execute("ALTER TABLE evidence RENAME TO evidence_v1")
         for statement in SCHEMA if found < 2 else ():
             db.execute(statement)
-        db.execute(COLLECTIONS)
+        db.execute(SECTIONS)
+        if found < 3:
+            db.execute(COLLECTIONS)
+        if found in (2, 3):
+            for document, in db.execute("SELECT id FROM document").fetchall():
+                source, packed = db.execute("SELECT source, body FROM document WHERE id = ?", (document,)).fetchone()
+                db.executemany("INSERT INTO section (rowid, page, title, text) VALUES (?, ?, ?, ?)",
+                               section_rows(document, source, zlib.decompress(packed).decode("utf-8")))
         if found == 1:
             old = db.execute("SELECT source, version, revision, line, text FROM evidence_v1 "
                              "ORDER BY source, version, line")
@@ -150,7 +216,7 @@ def upgrade(db):
                 body = "\n".join(texts.get(number, "") for number in range(1, max(texts) + 1))
                 add_document(db, source, version, revision, body)
             db.execute("DROP TABLE evidence_v1")
-        for source, version in db.execute("SELECT source, version FROM document").fetchall():
+        for source, version in db.execute("SELECT source, version FROM document").fetchall() if found < 3 else ():
             show_as_set(db, source, version)
         db.execute(f"PRAGMA user_version = {FORMAT}")
     if found == 1:
@@ -435,7 +501,7 @@ def export_collection(db_path, name, version, target):
 def pack_label(path):
     """Return the name and version a pack should be listed under, or raise if it is not a pack."""
     try:
-        with closing(open_for_reading(path)) as pack:
+        with closing(open_for_reading(path, OLDEST_PACK)) as pack:
             held = pack.execute("SELECT name, version FROM collection").fetchall() if catalog_format(pack) else []
     except sqlite3.Error as exc:
         raise ValueError(f"this is not a current Cold Memory file: {exc}") from exc
@@ -464,7 +530,7 @@ def import_pack(db_path, path):
     """Copy every set of docs in a pack, replacing sets with the same name and version, in one transaction."""
     pack_label(path)
     files = total = 0
-    with closing(open_for_reading(path)) as pack, closing(open_for_import(db_path)) as db, db:
+    with closing(open_for_reading(path, OLDEST_PACK)) as pack, closing(open_for_import(db_path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         for name, version, origin, when, repo, folder, ref, days in pack.execute("SELECT * FROM collection").fetchall():
             where, bounds = in_collection(name)
@@ -518,10 +584,10 @@ def glob_case_alias(terms):
     return symbol, list(dict.fromkeys(expanded))
 
 
-def open_for_reading(db_path):
+def open_for_reading(db_path, oldest=FORMAT):
     db = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
     try:
-        if 0 < catalog_format(db) < FORMAT:
+        if 0 < catalog_format(db) < oldest:
             raise sqlite3.DatabaseError("catalog uses an older format; run cold-memory upgrade")
     except BaseException:
         db.close()
@@ -551,16 +617,68 @@ def recall(db_path, version, query, *, name=None, limit=3):
             "matches": rows}
 
 
+SECTION_SQL = f"""
+    WITH best AS MATERIALIZED (
+        SELECT section.rowid AS id, bm25(section, 3, 4, 1) AS score
+        FROM section CROSS JOIN document ON document.id = section.rowid >> {LINE_BITS}
+        WHERE section MATCH :match AND (:version IS NULL OR version = :version)
+          AND (:name IS NULL OR source = :name OR (source >= :name || '/' AND source < :name || '0'))
+        ORDER BY score, section.rowid LIMIT :limit
+    )
+    SELECT source, version, revision, best.id, best.id & {(1 << LINE_BITS) - 1}
+    FROM best CROSS JOIN document ON document.id = best.id >> {LINE_BITS} ORDER BY score, best.id
+"""
+
+
+def with_section(db, match, line=None, start=None, words=()):
+    """Add the section around a line to a match, or pick the best line of the section at start."""
+    packed, = db.execute("SELECT body FROM document WHERE source = ? AND version = ?",
+                         (match["source"], match["version"])).fetchone()
+    body = zlib.decompress(packed).decode("utf-8")
+    first, title, text = [row for row in split_sections(match["source"], body)[1] if row[0] <= (line or start)][-1]
+    lines = text.split("\n")
+    if not line:
+        # A word's first letters stand in for its other endings.
+        stems = {word.lower()[:max(4, len(word) - 3)] for word in words}
+        line = first + max(range(len(lines)), key=lambda at: sum(stem in lines[at].lower() for stem in stems))
+    return {**match, "line": line, "text": body.split("\n")[line - 1], "title": title,
+            "start": first, "end": first + len(lines) - 1, "section": text}
+
+
 def search(db_path, query, *, collection=None, version=None, limit=5):
-    """Recall across any docs and versions, then fall back to lines sharing some of the words."""
+    """Find the best section of each page: status ok needs every word, partial only some of them."""
     terms = re.findall(r"[^\W_]+", query)[:16]
-    found = recall(db_path, version, " ".join(terms) if len(terms) == 16 else query, name=collection, limit=limit)
     words = [term for term in terms if term.lower() not in COMMON_WORDS]
-    if found["matches"] or not words or not db_path.exists():
-        return found
+    if not words or not db_path.exists():
+        return {"status": "insufficient_evidence", "matches": []}
+    names = re.findall(r"\w+(?:[._]+\w+)+|\b[A-Za-z][a-z0-9]+[A-Z]\w*", query)
+    pages, exact = {}, []
+    if names or len(words) == 1 or glob_case_alias(terms):
+        exact = recall(db_path, version, " ".join(words[:16]) if len(terms) == 16 else query,
+                       name=collection, limit=limit * 4)["matches"]
     with closing(open_for_reading(db_path)) as db:
-        rows = catalog_format(db) and recall_rows(db, version, words, "", name=collection, limit=limit, loose=True)
-    return {"status": "partial" if rows else "insufficient_evidence", "matches": rows or []}
+        if not catalog_format(db):
+            return {"status": "insufficient_evidence", "matches": []}
+        for match in exact:
+            key = match["source"], match["version"]
+            if key not in pages and len(pages) < limit:
+                pages[key] = with_section(db, match, line=match["line"])
+        complete = bool(pages)
+        scope = {"version": version, "name": collection}
+        found = db.execute(SECTION_SQL, {**scope, "match": " OR ".join(f'"{word}"' for word in words),
+                                         "limit": limit * 8}).fetchall()
+        for source, held, revision, row, start in found:
+            if (source, held) in pages or len(pages) == limit:
+                continue
+            if not pages:
+                # A dotted or joined name must appear as written, not as scattered words.
+                every = " AND ".join(f'"{word}"' for word in dict.fromkeys([*words, *names]))
+                complete = bool(db.execute("SELECT 1 FROM section WHERE section MATCH ? AND rowid = ?",
+                                           (every, row)).fetchone())
+            pages[source, held] = with_section(db, {"source": source, "version": held, "revision": revision},
+                                               start=start, words=words)
+    return {"status": "ok" if complete else "partial" if pages else "insufficient_evidence",
+            "matches": list(pages.values())}
 
 
 def holds(db_path, name):

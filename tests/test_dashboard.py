@@ -180,6 +180,7 @@ class DashboardTest(Base):
         self.cli("import", "--source", "python/pathlib", "--version", "3.12", self.docs / "b.md")
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("DROP TABLE collection")
+            db.execute("DROP TABLE section")
             db.execute("PRAGMA user_version = 2")
         self.assertEqual(self.cli("upgrade"), {"status": "upgraded"})
         self.assertEqual([item["name"] for item in cold_memory.list_collections(self.db)], ["python"])

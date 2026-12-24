@@ -29,11 +29,11 @@ def text(description):
 
 TOOLS = [
     {"name": "search_docs",
-     "description": "Search stored documentation offline. Matches words within one line, so use 1 to 4 distinctive "
-                    "words or an API name, not a full sentence. Status partial means only some words matched. "
-                    "Follow up with read_docs for the surrounding text.",
+     "description": "Search stored documentation offline with a short question, distinctive words or an API name. "
+                    "Returns the best section of each page with its line numbers. Status partial means only some "
+                    "words matched, so check that it fits. Use read_docs when a section is truncated.",
      "inputSchema": {"type": "object", "required": ["query"], "properties": {
-         "query": text("distinctive words or an API name"),
+         "query": text("a short question, distinctive words or an API name"),
          "docs": text("limit to one set, such as python; see list_docs"),
          "version": text("limit to one stored version, such as 3.12"),
          "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "matches to return, default 5"}}},
@@ -83,8 +83,9 @@ def checked(tool, arguments):
 
 
 def shorten(line):
-    if len(line["text"]) > MAX_TEXT:
-        line.update(text=line["text"][:MAX_TEXT], truncated=True)
+    for field in ("text", "section"):
+        if len(line.get(field, "")) > MAX_TEXT:
+            line.update({field: line[field][:MAX_TEXT], "truncated": True})
     return line
 
 
@@ -165,7 +166,7 @@ def answer(db_path, message):
         wanted = params.get("protocolVersion")
         reply["result"] = {"protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
                            "capabilities": {"tools": {}}, "instructions": INSTRUCTIONS,
-                           "serverInfo": {"name": "cold-memory", "version": "0.3"}}
+                           "serverInfo": {"name": "cold-memory", "version": "0.4"}}
     elif method == "ping":
         reply["result"] = {}
     elif method == "tools/list":

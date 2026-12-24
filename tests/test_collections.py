@@ -156,6 +156,48 @@ class SearchTest(Base):
         self.assertFalse((self.root / "x").exists())
 
 
+class SectionTest(Base):
+    GUIDE = ("# Widgets\n\nIntro text.\n\n## Saving results\n\nUse a store.\nIt remembers every answer.\n\n"
+             "## Removing things\n\nCall drop.\n")
+
+    def setUp(self):
+        super().setUp()
+        self.write("guide.md", self.GUIDE)
+        self.write("other.md", "# Other\n\nA store is a shop.\n\n## Opening times\n\nThe store opens at nine.\n")
+        self.import_docs()
+
+    def find(self, query, **kwargs):
+        return cold_memory.search(self.db, query, collection="kit", **kwargs)
+
+    def test_words_spread_over_a_section_find_it_and_return_all_of_it(self):
+        found = self.find("how do I save an answer in the store")
+        best = found["matches"][0]
+        self.assertEqual((found["status"], best["source"], best["title"]), ("ok", "kit/guide.md", "Saving results"))
+        self.assertEqual((best["start"], best["end"]), (5, 8))
+        self.assertEqual(best["section"], "## Saving results\n\nUse a store.\nIt remembers every answer.")
+        self.assertIn(best["line"], range(5, 9))
+        self.assertEqual(best["text"], self.GUIDE.split("\n")[best["line"] - 1])
+
+    def test_each_page_appears_once(self):
+        sources = [match["source"] for match in self.find("store")["matches"]]
+        self.assertEqual(sorted(sources), ["kit/guide.md", "kit/other.md"])
+
+    def test_changed_and_removed_pages_leave_no_sections_behind(self):
+        # The newest document's number is used again, so a leftover would cite the wrong page.
+        self.write("other.md", "# Other\n\nNothing here.\n")
+        self.import_docs()
+        self.assertEqual(self.find("opening nine")["matches"], [])
+        self.cli("remove", "--source", "kit", "--version", "1")
+        self.assertEqual(self.find("store")["matches"], [])
+
+    def test_a_catalog_from_the_previous_format_gains_sections(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DROP TABLE IF EXISTS section")
+            db.execute("PRAGMA user_version = 3")
+        self.assertEqual(self.cli("upgrade"), {"status": "upgraded"})
+        self.assertEqual(self.find("saving answers")["matches"][0]["title"], "Saving results")
+
+
 class PackTest(Base):
     def setUp(self):
         super().setUp()
@@ -181,6 +223,12 @@ class PackTest(Base):
         hit, = self.recall("1", "amber")
         self.assertEqual((hit["source"], hit["line"]), ("kit/a.md", 2))
         self.assertRegex(hit["revision"], "^[0-9a-f]{64}$")
+
+    def test_a_pack_from_the_previous_format_still_imports(self):
+        self.change_pack("DROP TABLE section")
+        self.change_pack("PRAGMA user_version = 3")
+        self.cli("import-pack", self.pack)
+        self.assertEqual(cold_memory.search(self.other / "catalog.sqlite3", "amber switches")["status"], "ok")
 
     def test_damaged_or_foreign_files_change_nothing(self):
         self.import_docs("1")
