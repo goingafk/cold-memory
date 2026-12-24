@@ -4,6 +4,8 @@ from collections import deque
 from html.parser import HTMLParser
 import http.client
 import ipaddress
+from itertools import islice
+import queue
 import re
 import socket
 import ssl
@@ -22,7 +24,8 @@ MAX_SECONDS = 1800
 REQUEST_SECONDS = 120
 PAUSE = 0.2
 TRIES = 3
-SKIP_FILES = re.compile(r"\.(?!html?$)[a-z0-9]{1,5}$", re.IGNORECASE)
+SKIP_FILES = re.compile(r"\.(?!html?$)(?:[a-z][a-z0-9]{0,4}|7z)$", re.IGNORECASE)
+PAGE_FILE = re.compile(r"\.(?:html?|php|aspx?|md|txt)$", re.IGNORECASE)
 
 
 def tls():
@@ -50,6 +53,8 @@ def validate(url):
 class PublicConnection(http.client.HTTPSConnection):
     """Connects only to public addresses, checked on the very address used, so a name cannot switch in between."""
 
+    late = False
+
     def connect(self):
         found = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
         addresses = [entry[4][0] for entry in found]
@@ -60,6 +65,8 @@ class PublicConnection(http.client.HTTPSConnection):
                 raise ValueError(f"{self.host} is not a public address")
         addresses = addresses[:4]
         for number, address in enumerate(addresses):
+            if self.late:
+                raise OSError("took too long")
             try:
                 plain = socket.create_connection((address, self.port), self.timeout)
                 break
@@ -71,39 +78,43 @@ class PublicConnection(http.client.HTTPSConnection):
 
 
 def get(url, limit):
-    """Return (status, headers, up to limit bytes) for one address, without following redirects."""
-    parts = urlsplit(url)
-    link = PublicConnection(parts.hostname, 443, timeout=30, context=tls())
-    late, kept = threading.Event(), []
+    """Return (status, headers, up to limit bytes) for one address, without following redirects.
 
-    def stop():
-        # A socket's own timeout restarts with every byte, so a slow drip needs an end of its own.
-        late.set()
-        for sock in filter(None, (link.sock, *kept)):
+    The work runs in its own thread, because neither a stalled name lookup nor a server that sends
+    one byte at a time is stopped by a socket's timeout.
+    """
+    parts = urlsplit(url)
+    link, wires, answer = PublicConnection(parts.hostname, 443, timeout=30, context=tls()), [], queue.SimpleQueue()
+
+    def work():
+        try:
+            link.connect()
+            wires.append(link.sock)
+            link.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""),
+                         headers={"User-Agent": AGENT, "Accept": "text/html,text/plain,text/markdown"})
+            reply = link.getresponse()
+            answer.put((reply.status, {name.lower(): value for name, value in reply.getheaders()}, reply.read(limit)))
+        except BaseException as exc:
+            answer.put(exc)
+        finally:
+            link.close()
+
+    threading.Thread(target=work, daemon=True).start()
+    try:
+        found = answer.get(timeout=REQUEST_SECONDS)
+    except queue.Empty:
+        link.late = True
+        for sock in filter(None, (link.sock, *wires)):
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-
-    timer = threading.Timer(REQUEST_SECONDS, stop)
-    timer.daemon = True
-    timer.start()
-    try:
-        link.connect()
-        kept.append(link.sock)
-        link.request("GET", parts.path or "/", headers={"User-Agent": AGENT, "Accept": "text/html,text/plain,text/markdown"})
-        reply = link.getresponse()
-        body = reply.read(limit)
-        if late.is_set():
-            raise OSError("cut off")
-        return reply.status, {name.lower(): value for name, value in reply.getheaders()}, body
-    except (http.client.HTTPException, OSError) as exc:
-        if late.is_set():
-            raise OSError(f"{url} took too long") from exc
-        raise OSError(f"{url}: {exc or type(exc).__name__}") from exc
-    finally:
-        timer.cancel()
-        link.close()
+        raise OSError(f"{url} took too long") from None
+    if isinstance(found, (http.client.HTTPException, OSError)):
+        raise OSError(f"{url}: {found or type(found).__name__}") from found
+    if isinstance(found, BaseException):
+        raise found
+    return found
 
 
 class Links(HTMLParser):
@@ -117,22 +128,27 @@ class Links(HTMLParser):
 
 
 def split_pages(text):
-    """Split one long text file into (name, bytes) pages at its top-level headings, without a list of its lines."""
-    starts, fenced, at = [0], False, 0
+    """Yield (name, bytes) pages from one long text file, split at its top-level headings as they are found."""
+    used = {}
+
+    def page(start, end):
+        body = text[start:end].strip("\n")
+        first = body.lstrip()[:200].partition("\n")[0]
+        slug = re.sub(r"[^a-z0-9]+", "-", first.lstrip("# ").lower()).strip("-")[:80] or "page"
+        used[slug] = used.get(slug, 0) + 1
+        return f"{slug if used[slug] == 1 else f'{slug}-{used[slug]}'}.md", body.encode("utf-8")
+
+    start, at, fenced = 0, 0, False
     while at < len(text):
         end = text.find("\n", at)
         end = len(text) if end < 0 else end
         if text.startswith(("```", "~~~"), at) or text[at:at + 1].isspace() and cold_memory.FENCE.match(text, at, end):
             fenced = not fenced
-        elif text.startswith("# ", at) and not fenced and text[starts[-1]:at].strip():
-            starts.append(at)
+        elif text.startswith("# ", at) and not fenced and text[start:at].strip():
+            yield page(start, at)
+            start = at
         at = end + 1
-    used = {}
-    for start, end in zip(starts, [*starts[1:], len(text)]):
-        page = text[start:end].strip("\n")
-        slug = re.sub(r"[^a-z0-9]+", "-", page.lstrip()[:200].partition("\n")[0].lstrip("# ").lower()).strip("-")[:80] or "page"
-        used[slug] = used.get(slug, 0) + 1
-        yield f"{slug if used[slug] == 1 else f'{slug}-{used[slug]}'}.md", page.encode("utf-8")
+    yield page(start, len(text))
 
 
 class Crawl:
@@ -140,8 +156,8 @@ class Crawl:
         self.url, self.get, self.pause, self.max_pages = url, get, pause, max_pages
         self.host, path = urlsplit(url).netloc, urlsplit(url).path
         folder, _, last = path.rpartition("/")
-        # An address such as /docs means that folder, not everything beside it; /docs/page.html means /docs/.
-        self.scope = folder + "/" if not last or "." in last else path + "/"
+        # /docs and /docs/v3.0 mean those folders, not everything beside them; /docs/page.html means /docs/.
+        self.scope = folder + "/" if not last or PAGE_FILE.search(last) else path + "/"
         self.limited, self.robots, self.deadline = False, RobotFileParser(), time.monotonic() + MAX_SECONDS
 
     def ask(self, url, limit=cold_memory.MAX_FILE_BYTES + 1):
@@ -167,7 +183,9 @@ class Crawl:
             status, headers, body = self.ask(url, 512 * 1024)
             if status not in (301, 302, 303, 307, 308):
                 break
-            url = validate(urljoin(url, headers.get("location", "")))
+            moved = urljoin(url, headers.get("location", ""))
+            url, query = validate(moved), quote(urlsplit(moved).query, safe="=&%/:@!$'()*+,;~-._?")
+            url += f"?{query}" if query else ""
             if urlsplit(url).netloc != self.host:
                 raise ValueError("the site's robots.txt is on another site; use the address it points to")
         else:
@@ -185,7 +203,9 @@ class Crawl:
         text = body.decode("utf-8", "replace") if status == 200 and len(body) <= MAX_BYTES else ""
         if "html" in headers.get("content-type", "") or text.lstrip()[:1] in ("", "<"):
             return None
-        return list(split_pages(text))
+        pages = list(islice(split_pages(text), self.max_pages + 1))
+        self.limited = len(pages) > self.max_pages
+        return pages[:self.max_pages]
 
     def inside(self, base, link):
         """Return the plain address of a link that belongs to these docs, or None."""

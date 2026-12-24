@@ -69,6 +69,28 @@ class WebTest(Base):
         self.assertEqual(self.sources(), ["first-page.md", "second-page.md"])
         self.assertNotIn(base, self.site.asked)
 
+    def test_the_page_limit_also_covers_the_ready_made_text_file(self):
+        base = "https://docs.example.com/"
+        result = self.store({base + "llms-full.txt": "# a\n" * 5000, base: PAGE.format("unused")}, url=base, max_pages=5)
+        self.assertEqual((result["added"], result["limited"]), (5, True))
+        text, taken = "# a\n" * 2_000_000, []
+        import tracemalloc
+        tracemalloc.start()
+        for page in web.split_pages(text):
+            taken.append(page)
+            if len(taken) == 5:
+                break
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertLess(peak, 1_000_000)
+
+    def test_a_folder_with_a_dot_in_its_name_is_still_a_folder(self):
+        base = "https://docs.example.com/manual/"
+        self.store({base + "v3.0": f"-> {base}v3.0/", base + "llms-full.txt": "# Wrong\n\nviolet\n",
+                    base + "v3.0/": PAGE.format("amber <a href='/manual/v2.0/'>old</a><a href='v3.1'>next</a>"),
+                    base + "v3.0/v3.1": PAGE.format("cyan"), base + "v2.0/": PAGE.format("violet")}, url=base + "v3.0")
+        self.assertEqual(self.sources(), ["manual/v3.0/index.html", "manual/v3.0/v3.1.html"])
+
     def test_a_web_page_served_in_place_of_the_text_file_is_ignored(self):
         base = "https://docs.example.com/"
         self.store({base + "llms-full.txt": "<!doctype html><html>not found</html>", base: PAGE.format("amber")}, url=base)
@@ -116,6 +138,9 @@ class WebTest(Base):
         with self.assertRaisesRegex(ValueError, "robots.txt"):
             self.store({**rules, base + "/robots.txt": "-> /rules.txt"})
         with self.assertRaisesRegex(ValueError, "robots.txt"):
+            self.store({base + "/robots.txt": "-> /rules?site=guide", base + "/guide/": PAGE.format("amber"),
+                        base + "/rules?site=guide": "User-agent: *\nDisallow: /guide/"})
+        with self.assertRaisesRegex(ValueError, "robots.txt"):
             self.store({**rules, base + "/robots.txt": "-> https://evil.example/robots.txt"})
 
     def test_a_text_file_with_endless_short_lines_is_refused_cheaply(self):
@@ -150,6 +175,34 @@ class WebTest(Base):
             with self.assertRaisesRegex(OSError, "too long"):
                 web.get("https://docs.example.com/", 1000)
         self.assertLess(time.monotonic() - start, 3)
+
+    def test_a_stalled_name_lookup_is_cut_off_and_never_connects(self):
+        done = threading.Event()
+
+        def slow(*args, **kwargs):
+            time.sleep(0.8)
+            done.set()
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
+        start = time.monotonic()
+        with mock.patch.object(web.socket, "getaddrinfo", slow), mock.patch.object(web, "REQUEST_SECONDS", 0.2), \
+                mock.patch.object(web.socket, "create_connection", side_effect=OSError("no")) as connect:
+            with self.assertRaisesRegex(OSError, "too long"):
+                web.get("https://docs.example.com/", 1000)
+            self.assertLess(time.monotonic() - start, 0.6)
+            done.wait(3)
+            time.sleep(0.1)
+            connect.assert_not_called()
+
+    def test_the_query_of_an_address_is_sent(self):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        theirs.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+        def connect(link):
+            link.sock = ours
+        with mock.patch.object(web.PublicConnection, "connect", connect):
+            self.assertEqual(web.get("https://docs.example.com/rules?site=guide", 100)[2], b"ok")
+        self.assertTrue(theirs.recv(1000).startswith(b"GET /rules?site=guide HTTP/1.1"))
 
     def test_only_public_https_addresses_are_accepted(self):
         for url in ("http://docs.example.com/", "https://user:pw@docs.example.com/", "https://docs.example.com:8006/",

@@ -111,6 +111,16 @@ class DashboardTest(Base):
         jobs.back_up_due(now)
         self.assertEqual([job["action"] for job in jobs.shown], ["backup"])
 
+    def test_one_waiting_refresh_does_not_hold_up_the_others(self):
+        import cold_memory_dashboard as dashboard
+        from datetime import datetime, timedelta, timezone
+        for name in ("aa", "bb"):
+            cold_memory.import_collection(self.db, name, "1", [("a.md", b"amber\n")], lambda: "x", ("owner/" + name, "", "main"))
+        jobs = dashboard.Jobs(self.db)
+        jobs.download("dashboard", "aa", "1", "owner/aa", "", "main")
+        jobs.refresh_due(datetime.now(timezone.utc) + timedelta(days=30))
+        self.assertEqual([job["docs"] for job in jobs.shown], ["aa", "bb"])
+
     def test_backups_can_be_made_and_are_listed(self):
         self.import_docs("1")
         self.ask("POST", "/api/backup", {}, status=401)

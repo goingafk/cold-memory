@@ -81,6 +81,8 @@ class Jobs:
     def refresh_due(self, now):
         for item in cold_memory.list_collections(self.db_path):
             key = item["name"], item["version"]
+            if any((job["docs"], job["version"]) == key for job in self.shown):
+                continue
             due = datetime.fromisoformat(item["imported_at"]) + timedelta(days=item["refresh_days"])
             more = item["repo"] == cold_memory_popular.REPO and cold_memory_popular.waiting(self.db_path)
             if not item["repo"] or not item["refresh_days"] or now < due and not more:

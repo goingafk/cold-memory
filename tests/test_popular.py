@@ -115,6 +115,20 @@ class PopularTest(Base):
         self.update(later, limit=2)
         self.assertEqual(self.names(), ["Newer 103.md", "Newer 104.md"])
 
+    def test_a_page_that_took_over_a_title_is_not_replaced_by_the_old_one(self):
+        self.update()
+        self.wiki.pages[11] = ("Moved Person", 1, "A violet person.")
+        self.wiki.pages[107] = ("Famous Person", 1, "A crimson newcomer.")
+        self.wiki.pages[108] = ("Other Topic", 1, "Something else.")
+        self.wiki.pages[109] = ("Third Topic", 1, "Something more.")
+        self.wiki.views = {"Famous_Person": 900000, "Other_Topic": 800000, "Third_Topic": 700000}
+        later = TODAY + timedelta(31)  # after the title has been looked up again
+        for _ in range(2):
+            self.update(later, limit=3, seconds=0)
+            self.assertGreater(popular.waiting(self.db), 0)
+            text = cold_memory.read_lines(self.db, "popular/Famous Person.md", "latest", 1, 20)["lines"]
+            self.assertIn("A crimson newcomer.", [line["text"] for line in text])
+
     def test_names_are_looked_up_again_and_forgotten_ones_dropped(self):
         self.wiki.views["Coming_Soon"] = 400
         self.update()

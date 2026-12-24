@@ -21,7 +21,7 @@ MAX_LINE_CHARS = 1000
 # Folder and repository imports meet long one-line paragraphs and generated references.
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_FILE_LINE_CHARS = 10_000
-MAX_FILE_LINES = 500_000
+MAX_FILE_LINES = 1 << 20  # as many as the largest single import can hold
 BAD_NAME = re.compile(r"[\x00-\x1f\x7f]")
 # How often the dashboard downloads a set again, unless changed there. 0 means never.
 REFRESH_DAYS = 7
@@ -107,7 +107,7 @@ def split_sections(source, body):
     """Return the page's title and its sections as (first line, title, text), in order."""
     name = source.split("/", 1)[-1]
     lines, found, page = body.split("\n"), [], None
-    start, title, fenced = 1, name, False
+    start, title, fenced = 1, None, False
 
     def close(end):
         first, last = start, end
@@ -138,7 +138,7 @@ def split_sections(source, body):
                 title = heading.strip()[:300]
                 page = page or title
     close(len(lines))
-    found = [(first, page if page and title == name else title, text) for first, title, text in found]
+    found = [(first, title or page or name, text) for first, title, text in found]
     return f"{page or ''} {re.sub(r'[/_.-]+', ' ', name)}".strip(), found
 
 
@@ -265,6 +265,8 @@ class ReadableText(HTMLParser):
         self.line = ""
 
     def keep(self, text):
+        if len(self.lines) >= MAX_FILE_LINES:
+            raise ValueError("too many lines")
         self.lines.append(text)
         if self.main:
             self.main_lines.append(text)
@@ -573,7 +575,8 @@ def import_pack(db_path, path):
                                       (*bounds, version)).fetchall():
                 remove_document(db, source, version)
             before = files
-            huge = pack.execute(f"SELECT 1 FROM document WHERE {where} AND version = ? AND length(body) > ?",
+            huge = pack.execute(f"SELECT 1 FROM document WHERE {where} AND version = ? "
+                                "AND (typeof(body) <> 'blob' OR length(body) > ?)",
                                 (*bounds, version, MAX_FILE_BYTES + (1 << 16))).fetchone()
             if huge:  # checked without reading it
                 raise ValueError("this file is damaged")

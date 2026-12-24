@@ -102,11 +102,11 @@ def search_docs(db_path, query, docs=None, version=None, limit=5):
 
 
 def find(db_path, query, docs, version, limit):
-    if docs and not cold_memory.holds(db_path, docs):
+    found = cold_memory.search(db_path, query, collection=docs, version=version, limit=limit)
+    if docs and not found["matches"] and not cold_memory.holds(db_path, docs):
         return {"status": "docs_not_stored", "docs": docs, "matches": [],
                 "stored": sorted({item["name"] for item in cold_memory.list_collections(db_path)}),
                 "next": "call add_docs to download the complete set, then search again"}
-    found = cold_memory.search(db_path, query, collection=docs, version=version, limit=limit)
     for match in found["matches"]:
         shorten(match).pop("revision")
     return found

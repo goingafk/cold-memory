@@ -12,6 +12,8 @@ import cold_memory_activity as activity
 
 KEEP = 3
 EVERY = timedelta(hours=24)
+# Each table and the catalog format that introduced it.
+TABLES = {"evidence": 1, "document": 2, "declaration": 2, "collection": 3, "section": 4}
 NAME = re.compile(r"catalog-\d{8}T\d{12}Z\.sqlite3")
 
 
@@ -45,7 +47,11 @@ def check(path):
     try:
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
             healthy = db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
-            healthy = healthy and cold_memory.catalog_format(db) > 0
+            found = cold_memory.catalog_format(db)
+            healthy = healthy and found > 0
+            for table, since in TABLES.items():
+                if healthy and found >= since:
+                    db.execute(f"SELECT * FROM {table} LIMIT 0")
     except sqlite3.Error:
         healthy = False
     if not healthy:

@@ -197,6 +197,15 @@ class SectionTest(Base):
             self.assertEqual(self.find("saving answers")["matches"][0]["title"], "Saving results")
         self.assertEqual(self.find("saving answers")["matches"], [])
 
+    def test_a_heading_equal_to_the_file_name_keeps_its_own_title(self):
+        self.write("notes.md", "# Overview\n\nFirst.\n\n## notes.md\n\nMagenta here.\n")
+        self.import_docs()
+        self.assertEqual(self.find("magenta")["matches"][0]["title"], "notes.md")
+
+    def test_a_web_page_with_endless_blocks_is_skipped(self):
+        self.write("big.html", "<p>x" * (cold_memory.MAX_FILE_LINES + 1))
+        self.assertEqual(self.import_docs()["skipped"], [{"file": "big.html", "reason": "too many lines"}])
+
     def test_each_page_appears_once(self):
         sources = [match["source"] for match in self.find("store")["matches"]]
         self.assertEqual(sorted(sources), ["kit/guide.md", "kit/other.md"])
@@ -265,6 +274,20 @@ class PackTest(Base):
                          "FROM collection")
         self.assertIn("nothing to import", self.cli("import-pack", self.pack, ok=False))
         self.assertEqual(self.recall("1", "amber")[0]["source"], "extra/a.md")
+
+    def test_every_file_that_can_be_stored_can_be_moved(self):
+        (self.root / "long.txt").write_text("x\n" * 500_001)
+        self.cli("import", "--source", "kit/long.txt", "--version", "1", self.root / "long.txt")
+        moved = self.root / "moved.sqlite3"
+        self.cli("export", "--source", "kit", moved)
+        self.assertEqual(self.cli("import-pack", moved)["files"], 1)
+
+    def test_text_in_place_of_packed_bytes_is_refused_before_it_is_read(self):
+        from unittest import mock
+        self.change_pack("UPDATE document SET body = 'a' || char(0) || hex(zeroblob(10000000))")
+        with mock.patch.object(cold_memory, "unpacked", side_effect=AssertionError("it was read")):
+            with self.assertRaisesRegex(ValueError, "damaged"):
+                cold_memory.import_pack(self.other / "catalog.sqlite3", self.pack)
 
     def test_a_pack_with_odd_names_dates_or_huge_text_is_refused(self):
         self.change_pack("UPDATE document SET source = 'kit/a' || char(0) || 'b.md'")
@@ -417,6 +440,19 @@ class McpTest(Base):
         (key, (times, last)), = activity.used(self.db).items()
         self.assertEqual((key, times), (("kit", "2"), 2))
         self.assertRegex(last, r"^\d{4}-")
+
+    def test_docs_removed_during_a_search_are_reported_as_not_stored(self):
+        import cold_memory_mcp as mcp
+        from unittest import mock
+        self.write("a.md", "amber\n")
+        self.import_docs()
+        real = cold_memory.search
+
+        def remove_first(*args, **kwargs):
+            cold_memory.remove_collection(self.db, "kit", "1")
+            return real(*args, **kwargs)
+        with mock.patch.object(cold_memory, "search", remove_first):
+            self.assertEqual(mcp.find(self.db, "amber", "kit", None, 5)["status"], "docs_not_stored")
 
     def test_miss_names_the_docs_that_are_stored(self):
         found = json.loads(self.call("search_docs", query="amber", docs="unreal")["content"][0]["text"])

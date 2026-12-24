@@ -102,6 +102,16 @@ class BackupTest(Base):
         self.cli("restore", name)
         self.assertEqual(self.hits("amber"), 1)
 
+    def test_a_copy_with_a_missing_table_is_refused(self):
+        for table in ("section", "declaration", "collection"):
+            self.change(f"{table} words\n")
+            name = self.cli("backup")["name"]
+            with closing(sqlite3.connect(self.folder / name)) as db, db:
+                db.execute(f"DROP TABLE {table}")
+            with self.subTest(table=table):
+                self.assertIn("damaged", self.cli("restore", name, ok=False))
+                self.assertEqual(self.hits(table), 1)
+
     def test_a_failed_restore_leaves_a_damaged_catalog_in_place(self):
         self.cli("backup")
         self.db.write_bytes(b"not a database at all" * 500)

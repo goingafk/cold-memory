@@ -232,9 +232,11 @@ def fetch(db_path, docs, version, ask=get, today=None, limit=LIMIT, days=DAYS, s
             older = []
 
         def files():
+            taken = set()  # a page may have taken over the title of an older one
             for page in [*chosen, *older]:
                 row = db.execute("SELECT file, body FROM page WHERE id = ?", (page,)).fetchone()
-                if row:
+                if row and row[0] not in taken:
+                    taken.add(row[0])
                     yield row[0], zlib.decompress(row[1])
 
         result = cold_memory.import_collection(db_path, docs, version, files(), lambda: "https://en.wikipedia.org/",
