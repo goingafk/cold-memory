@@ -88,8 +88,8 @@ class Jobs:
             pause = 60 if more else RETRY_SECONDS
             if time.monotonic() - self.tried.get(key, -RETRY_SECONDS) < pause:
                 continue
-            self.tried[key] = time.monotonic()
             self.download("schedule", *key, item["repo"], item["path"], item["ref"])
+            self.tried[key] = time.monotonic()
 
     def back_up(self, actor):
         def work():
@@ -99,16 +99,16 @@ class Jobs:
 
     def back_up_due(self, now):
         if backup.due(self.db_path, now) and time.monotonic() - self.tried.get("backup", -RETRY_SECONDS) >= RETRY_SECONDS:
-            self.tried["backup"] = time.monotonic()
             self.back_up("schedule")
+            self.tried["backup"] = time.monotonic()  # only once it is in the queue
 
     def schedule(self):
         while True:
-            try:
-                self.back_up_due(datetime.now(timezone.utc))
-                self.refresh_due(datetime.now(timezone.utc))
-            except FAILURES as exc:
-                print(f"cold-memory: schedule: {exc}", file=sys.stderr, flush=True)
+            for step in (self.back_up_due, self.refresh_due):  # trouble with one must not stop the other
+                try:
+                    step(datetime.now(timezone.utc))
+                except Exception as exc:
+                    print(f"cold-memory: schedule: {exc}", file=sys.stderr, flush=True)
             time.sleep(60)
 
 
@@ -197,7 +197,7 @@ class Dashboard:
         ready = {}
         for item in files:
             name = field(item, "name").strip("/")
-            if name in ready or any(part in ("", ".", "..") for part in name.split("/")):
+            if name in ready or cold_memory.BAD_NAME.search(name) or any(part in ("", ".", "..") for part in name.split("/")):
                 raise ValueError(f"unusable file name: {name}")
             if not cold_memory.is_text_file(name):
                 raise ValueError(f"{name} is not a supported text file")

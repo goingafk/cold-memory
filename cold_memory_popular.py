@@ -26,6 +26,8 @@ DAYS = 365
 SINCE = "2025-01-01"
 TURN_SECONDS = 240
 SETTLED = timedelta(days=7)
+# Names are looked up again, because pages move and missing ones get written.
+RECHECK, RECHECK_MISSING = timedelta(days=30), timedelta(days=3)
 READS = "https://wikimedia.org/api/rest_v1/metrics/pageviews/top/en.wikipedia"
 API = "https://en.wikipedia.org/w/api.php"
 NOT_A_TOPIC = re.compile(r"(?:Special|Wikipedia|Portal|File|Help|Category|Template|User|Talk|User_talk|Wikipedia_talk|"
@@ -34,7 +36,7 @@ LAST_PART = re.compile(r"\n== *(?:References|Notes|Citations|Sources|See also|Ex
                        r"Bibliography) *==\n.*?(?=\n== *[^=]|\Z)", re.DOTALL)
 SCHEMA = """
     CREATE TABLE IF NOT EXISTS day (at TEXT PRIMARY KEY, reads BLOB);
-    CREATE TABLE IF NOT EXISTS name (name TEXT PRIMARY KEY, page INTEGER);
+    CREATE TABLE IF NOT EXISTS name (name TEXT PRIMARY KEY, page INTEGER, checked TEXT);
     CREATE TABLE IF NOT EXISTS page (id INTEGER PRIMARY KEY, title TEXT, held INTEGER, fetched TEXT, file TEXT, body BLOB);
     CREATE TABLE IF NOT EXISTS fact (name TEXT PRIMARY KEY, value)
 """
@@ -108,9 +110,13 @@ def count_reads(db):
     return {name: count for name, count in views.items() if name in phones and seen[name] > 1}
 
 
-def find_pages(db, ask, names):
+def find_pages(db, ask, names, today):
     """Look up which page each new name leads to; 0 means none that can be used."""
-    known = {name for name, in db.execute("SELECT name FROM name")}
+    with db:
+        db.executemany("DELETE FROM name WHERE name = ?",
+                       [row for row in db.execute("SELECT name FROM name").fetchall() if row[0] not in names])
+    known = {name for name, in db.execute("SELECT name FROM name WHERE checked > CASE WHEN page THEN ? ELSE ? END",
+                                          ((today - RECHECK).isoformat(), (today - RECHECK_MISSING).isoformat()))}
     for some in groups(sorted(names - known)):
         found = api(ask, prop="info|pageprops", ppprop="disambiguation", redirects=1, titles="|".join(some))
         steps = {step["from"]: step["to"] for kind in ("normalized", "redirects") for step in found.get(kind, ())}
@@ -119,7 +125,8 @@ def find_pages(db, ask, names):
         with db:
             for name in some:
                 title = steps.get(name, name.replace("_", " "))
-                db.execute("INSERT INTO name VALUES (?, ?)", (name, pages.get(steps.get(title, title), 0)))
+                db.execute("INSERT OR REPLACE INTO name VALUES (?, ?, ?)",
+                           (name, pages.get(steps.get(title, title), 0), today.isoformat()))
 
 
 def first_new_page(db, ask):
@@ -135,10 +142,10 @@ def first_new_page(db, ask):
     return numbers[len(numbers) // 2]
 
 
-def choose(db, ask, limit):
+def choose(db, ask, limit, today):
     """Return page numbers in the order they matter: new pages by views, then the rest by views."""
     views = count_reads(db)
-    find_pages(db, ask, views.keys())
+    find_pages(db, ask, views.keys(), today)
     totals = Counter()
     for name, page in db.execute("SELECT name, page FROM name WHERE page > 0"):
         totals[page] += views.get(name, 0)
@@ -177,7 +184,8 @@ def refresh_pages(db, ask, chosen, today, seconds):
         return revision != current[page] and (page in busy or date.fromisoformat(fetched) + SETTLED <= today)
 
     with db:
-        gone = [(page,) for page in held if page not in current]
+        wanted = set(chosen)
+        gone = [(page,) for page in held if page in wanted and page not in current]
         db.executemany("DELETE FROM page WHERE id = ?", gone)
     todo = [page for page in chosen if page in current and stale(page)]
     end = time.monotonic() + seconds
@@ -212,11 +220,19 @@ def fetch(db_path, docs, version, ask=get, today=None, limit=LIMIT, days=DAYS, s
     with closing(sqlite3.connect(state_path(db_path))) as db:
         db.executescript(SCHEMA)
         read_days(db, ask, today, days)
-        chosen = choose(db, ask, limit)
+        chosen = choose(db, ask, limit, today)
         left = refresh_pages(db, ask, chosen, today, seconds)
 
+        kept = set(chosen)
+        # Pages that fell off the list stay until everything that replaces them is here.
+        older = [page for page, in db.execute("SELECT id FROM page").fetchall() if page not in kept]
+        if not left:
+            with db:
+                db.executemany("DELETE FROM page WHERE id = ?", [(page,) for page in older])
+            older = []
+
         def files():
-            for page in chosen:
+            for page in [*chosen, *older]:
                 row = db.execute("SELECT file, body FROM page WHERE id = ?", (page,)).fetchone()
                 if row:
                     yield row[0], zlib.decompress(row[1])

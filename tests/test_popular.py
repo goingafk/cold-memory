@@ -1,4 +1,6 @@
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
 import cold_memory
@@ -101,6 +103,27 @@ class PopularTest(Base):
         self.assertEqual([job["docs"] for job in board.shown], ["popular"])
         self.update()
         self.assertEqual((len(self.names()), popular.waiting(self.db)), (3, 0))
+
+    def test_a_short_turn_never_drops_pages_that_are_still_there(self):
+        self.update(limit=2)
+        for number in (103, 104, 105):
+            self.wiki.pages[number] = (f"Newer {number}", 1, "Fresh text.")
+            self.wiki.views[f"Newer_{number}"] = 5000
+        later = TODAY + timedelta(2)
+        self.update(later, limit=2, seconds=0)
+        self.assertEqual(self.names(), ["New Film.md", "Newer 103.md", "Old Film.md"])
+        self.update(later, limit=2)
+        self.assertEqual(self.names(), ["Newer 103.md", "Newer 104.md"])
+
+    def test_names_are_looked_up_again_and_forgotten_ones_dropped(self):
+        self.wiki.views["Coming_Soon"] = 400
+        self.update()
+        self.wiki.pages[106] = ("Coming Soon", 1, "It is here.")
+        del self.wiki.views["New_Movie"]
+        self.update(TODAY + timedelta(4))
+        self.assertIn("Coming Soon.md", self.names())
+        with closing(sqlite3.connect(popular.state_path(self.db))) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM name WHERE name = 'New_Movie'").fetchone(), (0,))
 
     def test_an_error_on_the_way_keeps_everything_stored(self):
         self.update()

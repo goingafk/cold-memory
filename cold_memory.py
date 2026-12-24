@@ -21,6 +21,8 @@ MAX_LINE_CHARS = 1000
 # Folder and repository imports meet long one-line paragraphs and generated references.
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_FILE_LINE_CHARS = 10_000
+MAX_FILE_LINES = 500_000
+BAD_NAME = re.compile(r"[\x00-\x1f\x7f]")
 # How often the dashboard downloads a set again, unless changed there. 0 means never.
 REFRESH_DAYS = 7
 MAX_COLLECTION_BYTES = 2 * 1024 ** 3
@@ -136,6 +138,7 @@ def split_sections(source, body):
                 title = heading.strip()[:300]
                 page = page or title
     close(len(lines))
+    found = [(first, page if page and title == name else title, text) for first, title, text in found]
     return f"{page or ''} {re.sub(r'[/_.-]+', ' ', name)}".strip(), found
 
 
@@ -312,6 +315,8 @@ def readable(name, blob):
         body = blob.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise ValueError("not UTF-8 text") from None
+    if body.count("\n") > MAX_FILE_LINES:
+        raise ValueError("too many lines")
     if Path(name).suffix.lower() in HTML_SUFFIXES:
         page = ReadableText()
         page.feed(body)
@@ -323,8 +328,6 @@ def readable(name, blob):
     lines = numbered_lines(body)
     if not lines:
         raise ValueError("no text")
-    if lines[-1][0] >= 1 << LINE_BITS:
-        raise ValueError("too many lines")
     if max(len(text) for _, text in lines) > MAX_FILE_LINE_CHARS:
         raise ValueError("a line is over 10,000 characters")
     return body
@@ -388,8 +391,8 @@ def import_collection(db_path, name, version, files, origin, remote=(None, None,
         for file, blob in files:
             source = f"{name}/{file}"
             try:
-                if len(source) > 400:
-                    raise ValueError("path over 400 characters")
+                if len(source) > 400 or BAD_NAME.search(source):
+                    raise ValueError("path over 400 characters, or with control characters")
                 body = readable(file, blob)
             except ValueError as exc:
                 skipped.append({"file": file, "reason": str(exc)})
@@ -569,9 +572,14 @@ def import_pack(db_path, path):
             for source, in db.execute(f"SELECT source FROM document WHERE {where} AND version = ?",
                                       (*bounds, version)).fetchall():
                 remove_document(db, source, version)
+            before = files
+            huge = pack.execute(f"SELECT 1 FROM document WHERE {where} AND version = ? AND length(body) > ?",
+                                (*bounds, version, MAX_FILE_BYTES + (1 << 16))).fetchone()
+            if huge:  # checked without reading it
+                raise ValueError("this file is damaged")
             for source, revision, packed in pack.execute(
                     f"SELECT source, revision, body FROM document WHERE {where} AND version = ?", (*bounds, version)):
-                if not isinstance(source, str) or len(source) > 400:
+                if not isinstance(source, str) or len(source) > 400 or BAD_NAME.search(source):
                     raise ValueError("this file is damaged")
                 body = unpacked(source, revision, packed)
                 total += len(body)
@@ -579,6 +587,8 @@ def import_pack(db_path, path):
                     raise ValueError("this file holds over 2 GiB of text")
                 add_document(db, source, version, revision, body)
                 files += 1
+            if files == before:
+                raise ValueError(f"nothing to import; the file holds no documents for {name} {version}")
             try:
                 sibling("cold_memory_fetch").resolve(name, version, repo or "", folder, ref)
                 remote = (repo, folder, ref, days if type(days) is int and 0 <= days <= 365 else REFRESH_DAYS)
@@ -586,11 +596,10 @@ def import_pack(db_path, path):
                     remote = (None, None, None, 0)
             except (TypeError, ValueError):
                 remote = (None, None, None, 0)
-            datetime.fromisoformat(when)
+            if not isinstance(when, str) or not datetime.fromisoformat(when).tzinfo:
+                raise ValueError("this file is damaged")
             db.execute("INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        (name, version, str(origin)[:500], when, *remote))
-        if not files:
-            raise ValueError("nothing to import; the file holds no documents for its docs")
     return {"status": "imported", "files": files}
 
 
@@ -627,24 +636,28 @@ def open_for_reading(db_path, oldest=FORMAT):
     return db
 
 
+def exact_rows(db, version, query, name, limit):
+    """Find lines holding every word, preferring the declaration of a name at the start of the query."""
+    terms, initial = re.findall(r"[^\W_]+", query), QUERY_SYMBOL.match(query)
+    symbol = initial[1].rsplit(".", 1)[-1].lower() if initial else ""
+    rows = recall_rows(db, version, terms, symbol, name=name, limit=limit)
+    alias = glob_case_alias(terms) if not rows else None
+    if alias:
+        symbol, expanded = alias
+        rows = recall_rows(db, version, expanded, symbol, prose=False, name=name, limit=limit)
+    return rows
+
+
 def recall(db_path, version, query, *, name=None, limit=3):
     if len(query) > MAX_QUERY_CHARS:
         raise ValueError("query exceeds 250 characters")
     terms = re.findall(r"[^\W_]+", query)
     if not terms or len(terms) > 16:
         raise ValueError("query needs 1–16 words")
-    initial = QUERY_SYMBOL.match(query)
-    symbol = initial[1].rsplit(".", 1)[-1].lower() if initial else ""
     rows = []
     if db_path.exists():
         with closing(open_for_reading(db_path)) as db:
-            if not catalog_format(db):
-                return {"status": "insufficient_evidence", "matches": []}
-            rows = recall_rows(db, version, terms, symbol, name=name, limit=limit)
-            alias = glob_case_alias(terms) if not rows else None
-            if alias:
-                symbol, expanded = alias
-                rows = recall_rows(db, version, expanded, symbol, prose=False, name=name, limit=limit)
+            rows = exact_rows(db, version, query, name, limit) if catalog_format(db) else []
     return {"status": "ok" if rows else "insufficient_evidence",
             "matches": rows}
 
@@ -685,12 +698,12 @@ def search(db_path, query, *, collection=None, version=None, limit=5):
         return {"status": "insufficient_evidence", "matches": []}
     names = re.findall(r"\w+(?:[._]+\w+)+|\b[A-Za-z][a-z0-9]+[A-Z]\w*", query)
     pages, exact = {}, []
-    if names or len(words) == 1 or glob_case_alias(terms):
-        exact = recall(db_path, version, " ".join(words[:16]) if len(terms) == 16 else query,
-                       name=collection, limit=limit * 4)["matches"]
     with closing(open_for_reading(db_path)) as db:
         if not catalog_format(db):
             return {"status": "insufficient_evidence", "matches": []}
+        db.execute("BEGIN")  # one moment in time, even while docs are being replaced
+        if names or len(words) == 1 or glob_case_alias(terms):
+            exact = exact_rows(db, version, " ".join(words) if len(terms) == 16 else query, collection, limit * 4)
         for match in exact:
             key = match["source"], match["version"]
             if key not in pages and len(pages) < limit:
@@ -785,6 +798,13 @@ def sibling(module):
     return importlib.import_module(module)
 
 
+def change(db_path, action, docs, version, work):
+    """Run a change from the command line: never together with another change or a restore, and logged."""
+    activity = sibling("cold_memory_activity")
+    with activity.one_change_at_a_time(db_path):
+        return activity.record(db_path, "command line", action, docs, version, work)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -864,19 +884,18 @@ def main():
             print(json.dumps({"collections": list_collections(db_path)}, ensure_ascii=False))
             return
         if args.command == "import-pack":
-            print(json.dumps(sibling("cold_memory_activity").record(
-                db_path, "command line", "import", *pack_label(args.path), lambda: import_pack(db_path, args.path))))
+            print(json.dumps(change(db_path, "import", *pack_label(args.path), lambda: import_pack(db_path, args.path))))
             return
         if args.version is not None:
             validate_version(args.version)
         if args.command == "import-dir":
-            output = sibling("cold_memory_activity").record(
-                db_path, "command line", "import", args.source, args.version,
+            output = change(
+                db_path, "import", args.source, args.version,
                 lambda: import_collection(db_path, args.source, args.version, folder_files(args.path, args.include),
                                           lambda: str(args.path.absolute())))
         elif args.command == "remove":
-            output = sibling("cold_memory_activity").record(
-                db_path, "command line", "remove", args.source, args.version,
+            output = change(
+                db_path, "remove", args.source, args.version,
                 lambda: remove_collection(db_path, args.source, args.version))
         elif args.command == "fetch":
             output = sibling("cold_memory_fetch").run(db_path, args.docs, args.version, args.repo, args.path, args.ref)
@@ -885,7 +904,8 @@ def main():
         elif args.command == "import":
             if not args.source.strip() or len(args.source) > 200:
                 raise ValueError("source needs 1–200 characters")
-            output = import_source(db_path, args.source, args.version, args.path)
+            with sibling("cold_memory_activity").one_change_at_a_time(db_path):
+                output = import_source(db_path, args.source, args.version, args.path)
         else:
             output = recall(db_path, args.version, args.query)
     except (OSError, EOFError, ValueError, sqlite3.Error, zlib.error) as exc:

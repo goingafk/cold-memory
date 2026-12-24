@@ -1,4 +1,6 @@
 import socket
+import threading
+import time
 from unittest import mock
 
 import cold_memory
@@ -96,6 +98,59 @@ class WebTest(Base):
         self.assertEqual(self.sources(), ["guide/c.html", "guide/index.html"])
         self.assertNotIn("https://evil.example/x", self.site.asked)
 
+    def test_an_address_without_its_last_slash_still_means_that_folder(self):
+        base = "https://docs.example.com"
+        self.store({base + "/guide": f"-> {base}/guide/", base + "/guide/": PAGE.format("amber <a href='/blog/x'>b</a>"),
+                    base + "/blog/x": PAGE.format("violet")}, url=base + "/guide")
+        self.assertEqual(self.sources(), ["guide/index.html"])
+        self.assertNotIn(base + "/blog/x", self.site.asked)
+
+    def test_hidden_parent_folders_in_links_are_refused(self):
+        base = "https://docs.example.com/guide/"
+        self.store({base: PAGE.format("amber <a href='%2e%2e/private'>x</a><a href='a%2f..%2f..%2fb'>y</a>")})
+        self.assertEqual([url for url in self.site.asked if ".." in url or "2e" in url or "private" in url], [])
+
+    def test_moved_robots_rules_are_followed_on_the_same_site_only(self):
+        base = "https://docs.example.com"
+        rules = {base + "/rules.txt": "User-agent: *\nDisallow: /guide/", base + "/guide/": PAGE.format("amber")}
+        with self.assertRaisesRegex(ValueError, "robots.txt"):
+            self.store({**rules, base + "/robots.txt": "-> /rules.txt"})
+        with self.assertRaisesRegex(ValueError, "robots.txt"):
+            self.store({**rules, base + "/robots.txt": "-> https://evil.example/robots.txt"})
+
+    def test_a_text_file_with_endless_short_lines_is_refused_cheaply(self):
+        import tracemalloc
+        text = "# a\n" + "x\n" * 3_000_000
+        tracemalloc.start()
+        pages = list(web.split_pages(text))
+        peak = tracemalloc.get_traced_memory()[1]
+        with self.assertRaisesRegex(ValueError, "too many lines"):
+            cold_memory.readable(*pages[0])
+        peak = max(peak, tracemalloc.get_traced_memory()[1])
+        tracemalloc.stop()
+        self.assertLess(peak, 60_000_000)
+
+    def test_a_server_that_drips_its_answer_is_cut_off(self):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+
+        def drip():
+            try:
+                for byte in b"HTTP/1.1 200 OK\r\nX: " + b"y" * 200:
+                    theirs.sendall(bytes([byte]))
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+        def connect(link):
+            link.sock = ours
+        threading.Thread(target=drip, daemon=True).start()
+        start = time.monotonic()
+        with mock.patch.object(web.PublicConnection, "connect", connect), mock.patch.object(web, "REQUEST_SECONDS", 0.4):
+            with self.assertRaisesRegex(OSError, "too long"):
+                web.get("https://docs.example.com/", 1000)
+        self.assertLess(time.monotonic() - start, 3)
+
     def test_only_public_https_addresses_are_accepted(self):
         for url in ("http://docs.example.com/", "https://user:pw@docs.example.com/", "https://docs.example.com:8006/",
                     "https://192.168.1.10/", "https://[::1]/", "https://localhost/", "https://pve/", "file:///etc/passwd"):
@@ -103,7 +158,7 @@ class WebTest(Base):
                 fetch.resolve("kit", "latest", url)
 
     def test_a_public_name_that_points_inside_the_home_network_is_refused(self):
-        for address in ("192.168.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "::ffff:10.0.0.1", "fd00::1"):
+        for address in ("192.168.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "::ffff:10.0.0.1", "fd00::1", "fec0::1"):
             family = socket.AF_INET6 if ":" in address else socket.AF_INET
             found = [(family, socket.SOCK_STREAM, 6, "", (address, 443))]
             with self.subTest(address=address), mock.patch.object(web.socket, "getaddrinfo", return_value=found), \

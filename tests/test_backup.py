@@ -71,6 +71,59 @@ class BackupTest(Base):
         self.assertEqual(self.hits("amber"), 1)
         self.assertEqual(len(list(self.data.glob("catalog.damaged-*"))), 1)
 
+    def test_changes_from_the_command_line_wait_for_a_restore(self):
+        with activity.one_change_at_a_time(self.db):
+            for args in (("remove", "--source", "kit", "--version", "1"), ("import-dir", "--source", "kit", "--version", "1",
+                         self.docs), ("import", "--source", "x", "--version", "1", self.docs / "a.md")):
+                self.assertIn("another", self.cli(*args, ok=False))
+        self.assertEqual(self.hits("amber"), 1)
+
+    def test_a_damaged_undo_copy_is_replaced_before_anything_changes(self):
+        first = self.cli("backup")["name"]
+        self.change("violet\n")
+        second = self.folder / self.cli("backup")["name"]
+        seen = second.stat().st_mtime_ns
+        second.write_bytes(b"damaged" * 1000)
+        os.utime(second, ns=(seen, seen))
+        undo = self.cli("restore", first)["undo"]
+        self.cli("restore", undo)
+        self.assertEqual(self.hits("violet"), 1)
+
+    def test_an_old_copy_that_cannot_be_converted_leaves_the_catalog_alone(self):
+        name = self.cli("backup")["name"]
+        with closing(sqlite3.connect(self.folder / name)) as db, db:
+            db.execute("DROP TABLE section")
+            db.execute("PRAGMA user_version = 3")
+        self.change("violet\n")
+        with mock.patch.object(cold_memory, "section_rows", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "disk full"):
+                backup.restore(self.db, name)
+        self.assertEqual(self.hits("violet"), 1)
+        self.cli("restore", name)
+        self.assertEqual(self.hits("amber"), 1)
+
+    def test_a_failed_restore_leaves_a_damaged_catalog_in_place(self):
+        self.cli("backup")
+        self.db.write_bytes(b"not a database at all" * 500)
+        with mock.patch.object(backup, "copy", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(sqlite3.OperationalError):
+                backup.restore(self.db)
+        self.assertTrue(self.db.exists())
+
+    def test_leftovers_of_a_missing_catalog_do_not_spoil_a_restore(self):
+        self.cli("backup")
+        self.db.unlink()
+        self.db.with_name("catalog.sqlite3-wal").write_bytes(b"old" * 5000)
+        self.cli("restore")
+        self.assertEqual(self.hits("amber"), 1)
+
+    def test_a_clock_set_back_does_not_prune_the_new_copy(self):
+        self.folder.mkdir()
+        for day in "123":
+            (self.folder / f"catalog-2099010{day}T000000000000Z.sqlite3").write_bytes(b"x")
+        name = self.cli("backup")["name"]
+        self.assertEqual(backup.stored(self.db)[0]["name"], name)
+
     def test_only_the_newest_copies_are_kept_and_an_unchanged_catalog_is_skipped(self):
         names = []
         for number in range(backup.KEEP + 2):

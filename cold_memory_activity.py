@@ -102,5 +102,5 @@ def one_change_at_a_time(db_path, wait=False):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
-            raise ValueError("another download is running; try again when it has finished") from None
+            raise ValueError("another change or download is running; try again when it has finished") from None
         yield

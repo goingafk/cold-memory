@@ -99,6 +99,18 @@ class DashboardTest(Base):
         self.assertEqual({p.name.split(".sqlite3")[0] for p in self.data.iterdir()},
                          {"catalog", "activity", "fetch.lock"})
 
+    def test_a_full_queue_only_delays_the_daily_backup(self):
+        import cold_memory_dashboard as dashboard
+        from datetime import datetime, timezone
+        self.import_docs("1")
+        jobs, now = dashboard.Jobs(self.db), datetime.now(timezone.utc)
+        jobs.shown = [{"docs": str(n), "version": "1"} for n in range(dashboard.MAX_QUEUED)]
+        with self.assertRaisesRegex(ValueError, "too many"):
+            jobs.back_up_due(now)
+        jobs.shown = []
+        jobs.back_up_due(now)
+        self.assertEqual([job["action"] for job in jobs.shown], ["backup"])
+
     def test_backups_can_be_made_and_are_listed(self):
         self.import_docs("1")
         self.ask("POST", "/api/backup", {}, status=401)

@@ -178,6 +178,25 @@ class SectionTest(Base):
         self.assertIn(best["line"], range(5, 9))
         self.assertEqual(best["text"], self.GUIDE.split("\n")[best["line"] - 1])
 
+    def test_text_before_the_first_heading_carries_the_page_title(self):
+        self.write("intro.mdx", "---\nid: 'x'\ntitle: 'Row rules'\n---\n\nKeep strangers out.\n\n## Next\n\nMore.\n")
+        self.write("plain.md", "Turquoise first.\n\n# Real title\n\nMore.\n")
+        self.import_docs()
+        self.assertEqual(self.find("strangers")["matches"][0]["title"], "Row rules")
+        self.assertEqual(self.find("turquoise")["matches"][0]["title"], "Real title")
+
+    def test_a_search_sees_one_moment_even_while_docs_are_removed(self):
+        from unittest import mock
+        real = cold_memory.with_section
+
+        def remove_first(db, match, **kwargs):
+            if cold_memory.holds(self.db, "kit"):
+                cold_memory.remove_collection(self.db, "kit", "1")
+            return real(db, match, **kwargs)
+        with mock.patch.object(cold_memory, "with_section", remove_first):
+            self.assertEqual(self.find("saving answers")["matches"][0]["title"], "Saving results")
+        self.assertEqual(self.find("saving answers")["matches"], [])
+
     def test_each_page_appears_once(self):
         sources = [match["source"] for match in self.find("store")["matches"]]
         self.assertEqual(sorted(sources), ["kit/guide.md", "kit/other.md"])
@@ -239,6 +258,22 @@ class PackTest(Base):
         self.pack.write_bytes(b"not a database, just some text that is long enough" * 40)
         self.assertIn("cold-memory:", self.cli("import-pack", self.pack, ok=False))
         self.assertEqual(len(self.recall("1", "amber")), 1)
+
+    def test_a_pack_with_an_empty_set_changes_nothing(self):
+        self.cli("import-dir", "--source", "extra", "--version", "1", self.docs)
+        self.change_pack("INSERT INTO collection SELECT 'extra', version, origin, imported_at, repo, path, ref, refresh_days "
+                         "FROM collection")
+        self.assertIn("nothing to import", self.cli("import-pack", self.pack, ok=False))
+        self.assertEqual(self.recall("1", "amber")[0]["source"], "extra/a.md")
+
+    def test_a_pack_with_odd_names_dates_or_huge_text_is_refused(self):
+        self.change_pack("UPDATE document SET source = 'kit/a' || char(0) || 'b.md'")
+        self.assertIn("damaged", self.cli("import-pack", self.pack, ok=False))
+        self.change_pack("UPDATE document SET source = 'kit/a.md', body = zeroblob(20000000)")
+        self.assertIn("damaged", self.cli("import-pack", self.pack, ok=False))
+        self.change_pack("UPDATE document SET body = ?", zlib.compress(b"amber"))
+        self.change_pack("UPDATE collection SET imported_at = '2026-01-01T00:00:00'")
+        self.assertIn("damaged", self.cli("import-pack", self.pack, ok=False))
 
     def test_a_pack_cannot_point_refreshes_somewhere_unsafe(self):
         self.change_pack("UPDATE collection SET repo = 'http://10.0.0.1/x', refresh_days = 1")

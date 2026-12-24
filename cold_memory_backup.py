@@ -68,7 +68,10 @@ def save(db_path, keep=KEEP):
         raise ValueError("not enough free space for a backup")
     folder(db_path).mkdir(mode=0o700, exist_ok=True)
     seen = stamp(db_path)
-    name = f"catalog-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}Z.sqlite3"
+    now, newest = datetime.now(timezone.utc), stored(db_path)[:1]
+    if newest and newest[0]["name"] >= f"catalog-{now:%Y%m%dT%H%M%S%f}Z.sqlite3":  # the clock was set back
+        now = datetime.strptime(newest[0]["name"][8:-9], "%Y%m%dT%H%M%S%f") + timedelta(microseconds=1)
+    name = f"catalog-{now:%Y%m%dT%H%M%S%f}Z.sqlite3"
     partial = folder(db_path) / (name + ".partial")
     try:
         copy(db_path, partial)
@@ -95,8 +98,19 @@ def due(db_path, now):
     return not copies or now - datetime.fromisoformat(copies[0]["at"]) >= EVERY
 
 
+def save_undo(db_path):
+    """Save the catalog as it is now, one copy more than usual so the copy being restored is not pruned."""
+    name = save(db_path, KEEP + 1)["name"]
+    try:
+        check(folder(db_path) / name)
+    except ValueError:  # an earlier copy that was damaged since; it looked current by its date
+        (folder(db_path) / name).unlink()
+        name = save(db_path, KEEP + 1)["name"]
+    return name
+
+
 def restore(db_path, name=None):
-    """Put a copy back in one transaction, after saving what is there now."""
+    """Put a copy back after saving what is there now. Nothing live changes until the new catalog is ready."""
     copies = [item["name"] for item in stored(db_path)]
     if not copies:
         raise ValueError("there are no backups yet")
@@ -104,18 +118,34 @@ def restore(db_path, name=None):
     if name not in copies:
         raise ValueError(f"no backup named {name}")
     check(folder(db_path) / name)
-    undo = None
-    if db_path.exists():
+    if shutil.disk_usage(db_path.parent).free < (folder(db_path) / name).stat().st_size * 3 + (64 << 20):
+        raise ValueError("not enough free space to restore")
+    ready, undo = folder(db_path) / "restoring.partial", None
+    try:
+        for left in folder(db_path).glob("restoring.partial*"):
+            left.unlink()
+        copy(folder(db_path) / name, ready)
+        with closing(sqlite3.connect(ready)) as db:
+            cold_memory.upgrade(db)
+            db.execute("PRAGMA journal_mode = DELETE")
+        check(ready)
+        ready.chmod(0o600)
         try:
             check(db_path)
+            healthy = True
         except ValueError:
-            mark = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-            for path in db_path.parent.glob(db_path.name + "*"):
-                path.rename(path.with_name(path.name.replace("catalog.", f"catalog.damaged-{mark}.", 1)))
+            healthy = False
+        if healthy:
+            undo = save_undo(db_path)
+            copy(ready, db_path)
         else:
-            undo = save(db_path, KEEP + 1)["name"]  # one extra, so the copy being restored is not pruned
-    copy(folder(db_path) / name, db_path)
-    db_path.chmod(0o600)
+            mark = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+            for path in sorted(db_path.parent.glob(db_path.name + "*"), reverse=True):  # the catalog itself last
+                path.rename(path.with_name(path.name.replace("catalog.", f"catalog.damaged-{mark}.", 1)))
+            ready.rename(db_path)
+    finally:
+        for left in folder(db_path).glob("restoring.partial*"):
+            left.unlink()
     with closing(cold_memory.open_for_import(db_path)):
         pass
     return {"status": "restored", "restored": name, "undo": undo}

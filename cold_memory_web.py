@@ -7,6 +7,7 @@ import ipaddress
 import re
 import socket
 import ssl
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -16,8 +17,9 @@ import cold_memory
 
 AGENT = "cold-memory"
 MAX_PAGES = 2000
-MAX_BYTES = 60 * 1024 * 1024  # held in memory, and the container may have only 512 MiB
+MAX_BYTES = 40 * 1024 * 1024  # held in memory, and the container may have only 512 MiB
 MAX_SECONDS = 1800
+REQUEST_SECONDS = 120
 PAUSE = 0.2
 TRIES = 3
 SKIP_FILES = re.compile(r"\.(?!html?$)[a-z0-9]{1,5}$", re.IGNORECASE)
@@ -39,7 +41,10 @@ def validate(url):
         raise ValueError("a docs site needs a plain https:// address")
     if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]", host):
         raise ValueError("a docs site needs a public host name, not an IP address or a local name")
-    return urlunsplit(("https", host, quote(unquote(parts.path or "/"), safe="/%:@!$&'()*+,;=~-._"), "", ""))
+    path = unquote(parts.path or "/")
+    if "\\" in path or any(part in (".", "..") for part in path.split("/")):
+        raise ValueError("the address contains hidden parent folders")
+    return urlunsplit(("https", host, quote(path, safe="/:@!$&'()*+,;=~-._"), "", ""))
 
 
 class PublicConnection(http.client.HTTPSConnection):
@@ -51,8 +56,9 @@ class PublicConnection(http.client.HTTPSConnection):
         for address in addresses:
             ip = ipaddress.ip_address(address)
             ip = getattr(ip, "ipv4_mapped", None) or ip
-            if not ip.is_global or ip.is_multicast:
+            if not ip.is_global or ip.is_multicast or getattr(ip, "is_site_local", False):
                 raise ValueError(f"{self.host} is not a public address")
+        addresses = addresses[:4]
         for number, address in enumerate(addresses):
             try:
                 plain = socket.create_connection((address, self.port), self.timeout)
@@ -60,20 +66,43 @@ class PublicConnection(http.client.HTTPSConnection):
             except OSError:
                 if number == len(addresses) - 1:
                     raise
-        self.sock = self._context.wrap_socket(plain, server_hostname=self.host)
+        self.sock = self._context.wrap_socket(plain, server_hostname=self.host, do_handshake_on_connect=False)
+        self.sock.do_handshake()
 
 
 def get(url, limit):
     """Return (status, headers, up to limit bytes) for one address, without following redirects."""
     parts = urlsplit(url)
     link = PublicConnection(parts.hostname, 443, timeout=30, context=tls())
+    late, kept = threading.Event(), []
+
+    def stop():
+        # A socket's own timeout restarts with every byte, so a slow drip needs an end of its own.
+        late.set()
+        for sock in filter(None, (link.sock, *kept)):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    timer = threading.Timer(REQUEST_SECONDS, stop)
+    timer.daemon = True
+    timer.start()
     try:
+        link.connect()
+        kept.append(link.sock)
         link.request("GET", parts.path or "/", headers={"User-Agent": AGENT, "Accept": "text/html,text/plain,text/markdown"})
         reply = link.getresponse()
-        return reply.status, {name.lower(): value for name, value in reply.getheaders()}, reply.read(limit)
-    except http.client.HTTPException as exc:
+        body = reply.read(limit)
+        if late.is_set():
+            raise OSError("cut off")
+        return reply.status, {name.lower(): value for name, value in reply.getheaders()}, body
+    except (http.client.HTTPException, OSError) as exc:
+        if late.is_set():
+            raise OSError(f"{url} took too long") from exc
         raise OSError(f"{url}: {exc or type(exc).__name__}") from exc
     finally:
+        timer.cancel()
         link.close()
 
 
@@ -88,27 +117,31 @@ class Links(HTMLParser):
 
 
 def split_pages(text):
-    """Split one long text file into (name, bytes) pages at its top-level headings."""
-    pages, current, fenced, used = [], [], False, {}
-    for line in text.split("\n"):
-        if cold_memory.FENCE.match(line):
+    """Split one long text file into (name, bytes) pages at its top-level headings, without a list of its lines."""
+    starts, fenced, at = [0], False, 0
+    while at < len(text):
+        end = text.find("\n", at)
+        end = len(text) if end < 0 else end
+        if text.startswith(("```", "~~~"), at) or text[at:at + 1].isspace() and cold_memory.FENCE.match(text, at, end):
             fenced = not fenced
-        if line.startswith("# ") and not fenced and any(kept.strip() for kept in current):
-            pages.append(current)
-            current = []
-        current.append(line)
-    for page in [*pages, current]:
-        first = next((line for line in page if line.strip()), "")
-        slug = re.sub(r"[^a-z0-9]+", "-", first.lstrip("# ").lower()).strip("-")[:80] or "page"
+        elif text.startswith("# ", at) and not fenced and text[starts[-1]:at].strip():
+            starts.append(at)
+        at = end + 1
+    used = {}
+    for start, end in zip(starts, [*starts[1:], len(text)]):
+        page = text[start:end].strip("\n")
+        slug = re.sub(r"[^a-z0-9]+", "-", page.lstrip()[:200].partition("\n")[0].lstrip("# ").lower()).strip("-")[:80] or "page"
         used[slug] = used.get(slug, 0) + 1
-        name = slug if used[slug] == 1 else f"{slug}-{used[slug]}"
-        yield f"{name}.md", "\n".join(page).encode("utf-8")
+        yield f"{slug if used[slug] == 1 else f'{slug}-{used[slug]}'}.md", page.encode("utf-8")
 
 
 class Crawl:
     def __init__(self, url, get, pause, max_pages):
         self.url, self.get, self.pause, self.max_pages = url, get, pause, max_pages
-        self.host, self.scope = urlsplit(url).netloc, urlsplit(url).path.rpartition("/")[0] + "/"
+        self.host, path = urlsplit(url).netloc, urlsplit(url).path
+        folder, _, last = path.rpartition("/")
+        # An address such as /docs means that folder, not everything beside it; /docs/page.html means /docs/.
+        self.scope = folder + "/" if not last or "." in last else path + "/"
         self.limited, self.robots, self.deadline = False, RobotFileParser(), time.monotonic() + MAX_SECONDS
 
     def ask(self, url, limit=cold_memory.MAX_FILE_BYTES + 1):
@@ -129,14 +162,23 @@ class Crawl:
         return self.robots.can_fetch(AGENT, url)
 
     def read_rules(self):
-        status, _, body = self.ask(f"https://{self.host}/robots.txt", 512 * 1024)
+        url = f"https://{self.host}/robots.txt"
+        for _ in range(5):
+            status, headers, body = self.ask(url, 512 * 1024)
+            if status not in (301, 302, 303, 307, 308):
+                break
+            url = validate(urljoin(url, headers.get("location", "")))
+            if urlsplit(url).netloc != self.host:
+                raise ValueError("the site's robots.txt is on another site; use the address it points to")
+        else:
+            raise ValueError("the site's robots.txt could not be read")
         self.robots.parse(body.decode("utf-8", "replace").splitlines() if status == 200 else [])
         if not self.allowed(self.url):
             raise ValueError("the site's robots.txt does not allow this")
         self.pause = max(self.pause, min(float(self.robots.crawl_delay(AGENT) or 0), 10))
 
     def text_file(self):
-        url = urljoin(self.url, "llms-full.txt")
+        url = f"https://{self.host}{self.scope}llms-full.txt"
         if not self.allowed(url):
             return None
         status, headers, body = self.ask(url, MAX_BYTES + 1)
@@ -153,7 +195,7 @@ class Crawl:
         except ValueError:
             return None
         path = urlsplit(url).path
-        keep = urlsplit(url).netloc == self.host and path.startswith(self.scope) and not SKIP_FILES.search(path)
+        keep = urlsplit(url).netloc == self.host and (path + "/").startswith(self.scope) and not SKIP_FILES.search(path)
         return url if keep and self.allowed(url) else None
 
     def pages(self):
