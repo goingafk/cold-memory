@@ -25,7 +25,7 @@ EOF
 }
 
 # Pinned so that the code installed as root cannot change under a reviewed copy of this script.
-default_ref=39c302e8bc03d775477f2d22ad32b8148e45f6fb
+default_ref=ad6326ee3ea9e776699c1eaa9026a1f549486470
 root_gib=4
 mount=/srv/cold-memory
 source_dir=/opt/cold-memory-src
