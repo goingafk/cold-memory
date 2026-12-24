@@ -99,6 +99,14 @@ class DashboardTest(Base):
         self.assertEqual({p.name.split(".sqlite3")[0] for p in self.data.iterdir()},
                          {"catalog", "activity", "fetch.lock"})
 
+    def test_backups_can_be_made_and_are_listed(self):
+        self.import_docs("1")
+        self.ask("POST", "/api/backup", {}, status=401)
+        self.sign_in()
+        self.ask("POST", "/api/backup", {}, status=202)
+        state = self.settle()
+        self.assertEqual((len(state["backups"]), state["activity"][0]["action"]), (1, "backup"))
+
     def test_a_downloaded_copy_can_be_added_back(self):
         self.import_docs("1")
         self.sign_in()

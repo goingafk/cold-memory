@@ -126,6 +126,8 @@ function draw() {
   $("legend").hidden = !state.sets.length;
   $("storage").textContent = `About ${size(state.disk.catalog)} used by stored docs, ${size(state.disk.free)} free of ${size(state.disk.total)}`;
   $("gauge").firstChild.style.width = `${100 * (1 - state.disk.free / state.disk.total)}%`;
+  const [backup] = state.backups;
+  $("backup").textContent = backup ? `Last backup ${ago(backup.at)}, ${plural(state.backups.length, "copy").replace("copys", "copies")} kept` : "No backup yet";
   drawJobs();
   drawActivity();
   if (selected && !state.sets.some((item) => key(item) === selected)) selected = null;
@@ -133,9 +135,9 @@ function draw() {
 }
 
 function drawJobs() {
-  const words = { download: "Downloading", upload: "Storing", remove: "Removing", edit: "Saving" };
-  const lines = state.jobs.map((job) => job.status === "running" ? `${words[job.action]} ${job.docs} ${job.version}`
-    : `${job.docs} ${job.version} is waiting its turn`);
+  const words = { download: "Downloading", upload: "Storing", remove: "Removing", edit: "Saving", backup: "Backing up" };
+  const lines = state.jobs.map((job) => job.status === "running" ? `${words[job.action]} ${job.docs} ${job.version}`.trim()
+    : job.action === "backup" ? "A backup is waiting its turn" : `${job.docs} ${job.version} is waiting its turn`);
   const other = state.last_download;
   if (other?.status === "downloading" && !state.jobs.some((job) => job.action === "download" && job.status === "running")) {
     lines.push(`Downloading ${other.docs} ${other.version}`);
@@ -151,7 +153,8 @@ function drawActivity() {
   $("activity").replaceChildren(...state.activity.slice(0, 40).map((event) => {
     const docs = `${event.docs} ${event.version}`;
     const failed = event.status === "failed";
-    const what = event.actor === "schedule" ? (failed ? `Automatic refresh of ${docs} failed` : `Automatic refresh updated ${docs}`)
+    const kept = { backup: ["Backup saved", "Backup failed"], restore: ["Restored from a backup", "Restore failed"] }[event.action];
+    const what = kept ? kept[Number(failed)] : event.actor === "schedule" ? (failed ? `Automatic refresh of ${docs} failed` : `Automatic refresh updated ${docs}`)
       : failed ? `${who[event.actor] ?? event.actor} tried to ${event.action} ${docs}, but it failed`
       : `${who[event.actor] ?? event.actor} ${did[event.action] ?? event.action} ${docs}`;
     const time = event.ms >= 1000 ? `took ${plural(Math.round(event.ms / 1000), "second")}` : "";
@@ -270,14 +273,14 @@ $("search").onsubmit = attempt(async () => {
   const text = $("search-text").value.trim();
   if (!text) return void ($("results").hidden = true);
   const found = await ask(`/api/search?${query({ q: text })}`);
-  const title = { ok: `Lines with every word of “${text}”`, partial: `No line has every word of “${text}”. These share some of them` }[found.status]
+  const title = { ok: `Best sections for “${text}”`, partial: `Nothing covers all of “${text}”. These come closest` }[found.status]
     ?? `Nothing stored matches “${text}”`;
   $("results").replaceChildren(el("div", { className: "title" }, el("h2", { textContent: title }),
     el("button", { className: "plain", textContent: "Clear", onclick: () => { $("results").hidden = true; $("search-text").value = ""; } })));
   if (found.matches.length) {
     $("results").append(el("ol", { className: "pane" }, ...found.matches.map((match) => el("li", {}, el("button", { type: "button",
       onclick: attempt(() => read(match.source, match.version, match.line)) }, match.text.trim().slice(0, 300),
-      el("span", { className: "where", textContent: `${match.source}, ${match.version}, line ${match.line}` }))))));
+      el("span", { className: "where", textContent: `${match.title}, in ${match.source}, ${match.version}, line ${match.line}` }))))));
   }
   $("results").hidden = false;
 });
@@ -356,6 +359,7 @@ $("signin-form").onsubmit = async (event) => {
     await refresh();
   } catch (error) { $("signin-error").textContent = sentence(error.message); }
 };
+$("backup-now").onclick = attempt(async () => { await ask("/api/backup", {}); await refresh(); });
 $("signout").onclick = attempt(async () => { await ask("/api/logout", {}); showSignIn(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden && $("signin").hidden) refresh(); });
 refresh();

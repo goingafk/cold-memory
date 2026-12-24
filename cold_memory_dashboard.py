@@ -19,6 +19,7 @@ import zlib
 
 import cold_memory
 import cold_memory_activity as activity
+import cold_memory_backup as backup
 import cold_memory_fetch
 
 PAGES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -87,9 +88,21 @@ class Jobs:
             self.tried[key] = time.monotonic()
             self.download("schedule", *key, item["repo"], item["path"], item["ref"])
 
+    def back_up(self, actor):
+        def work():
+            with activity.one_change_at_a_time(self.db_path, wait=True):
+                backup.run(self.db_path, actor)
+        self.add("backup", "", "", work)
+
+    def back_up_due(self, now):
+        if backup.due(self.db_path, now) and time.monotonic() - self.tried.get("backup", -RETRY_SECONDS) >= RETRY_SECONDS:
+            self.tried["backup"] = time.monotonic()
+            self.back_up("schedule")
+
     def schedule(self):
         while True:
             try:
+                self.back_up_due(datetime.now(timezone.utc))
                 self.refresh_due(datetime.now(timezone.utc))
             except FAILURES as exc:
                 print(f"cold-memory: schedule: {exc}", file=sys.stderr, flush=True)
@@ -141,7 +154,7 @@ class Dashboard:
         return {"sets": sets, "jobs": [dict(job) for job in self.jobs.shown],
                 "last_download": cold_memory_fetch.last_download(self.db_path),
                 "known": sorted(cold_memory_fetch.KNOWN), "activity": activity.recent(self.db_path),
-                "searches": activity.searches(self.db_path),
+                "searches": activity.searches(self.db_path), "backups": backup.stored(self.db_path),
                 "disk": {"total": disk.total, "free": disk.free,
                          "catalog": catalog}}
 
@@ -222,6 +235,9 @@ class Dashboard:
         self.jobs.change("remove", item["name"], item["version"], lambda: cold_memory.remove_collection(
             self.db_path, item["name"], item["version"]))
 
+    def back_up(self, _):
+        self.jobs.back_up("dashboard")
+
     def edit(self, body):
         item, name, version = self.stored(body), field(body, "new_docs"), field(body, "new_version")
         days = body.get("refresh_days")
@@ -247,7 +263,7 @@ def field(body, name, default=None, limit=1000):
 READS = {"/api/state": Dashboard.state, "/api/search": Dashboard.search, "/api/files": Dashboard.files,
          "/api/read": Dashboard.read}
 CHANGES = {"/api/add": Dashboard.add, "/api/upload": Dashboard.upload, "/api/refresh": Dashboard.refresh,
-           "/api/remove": Dashboard.remove, "/api/edit": Dashboard.edit}
+           "/api/remove": Dashboard.remove, "/api/edit": Dashboard.edit, "/api/backup": Dashboard.back_up}
 
 
 class Handler(BaseHTTPRequestHandler):

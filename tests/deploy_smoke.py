@@ -84,6 +84,17 @@ def guest_smoke():
     )
     receipt, result = map(json.loads, output.splitlines())
     verify_hit(receipt, result)
+    restored = checked(
+        *docker, "--tmpfs", "/srv/cold-memory:rw,nosuid,nodev,size=100m", BASE, "bash", "-ec",
+        "bash /src/scripts/install-ct.sh >&2; "
+        "cold-memory import --source workspace --version 2 /src/demo/workspace-v2.txt; "
+        "cold-memory backup >&2; rm /srv/cold-memory/store/catalog.sqlite3*; "
+        "cold-memory recall --version 2 'blue flag' | grep -q insufficient_evidence; "
+        "cold-memory restore >&2; cold-memory recall --version 2 'blue flag'; "
+        "test \"$(stat -c '%U %a' /srv/cold-memory/store/catalog.sqlite3)\" = 'cold-memory 600'",
+    )
+    verify_hit(*map(json.loads, restored.splitlines()))
+    print("PASS: a wiped catalog comes back from its backup")
     print("PASS: Debian guest install and reinstall, non-root catalog, offline recall, host and mount guards")
     upgraded = checked(
         *docker, "--tmpfs", "/srv/cold-memory:rw,nosuid,nodev,size=16m", BASE, "bash", "-ec",

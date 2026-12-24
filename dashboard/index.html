@@ -25,7 +25,7 @@
   <header>
     <h1>Cold Memory</h1>
     <form id="search" role="search">
-      <input id="search-text" type="search" aria-label="Search stored docs" placeholder="Search stored docs, for example ListView.builder">
+      <input id="search-text" type="search" aria-label="Search stored docs" placeholder="Ask a question or type an API name">
       <button>Search</button>
     </form>
     <button id="signout" class="plain">Sign out</button>
@@ -34,7 +34,7 @@
     <section id="results" class="window" aria-label="Search results" hidden></section>
     <section id="vault" aria-label="Stored docs">
       <div id="rack"></div>
-      <div id="floor"><div id="disk"><span id="gauge" aria-hidden="true"><span></span></span><span id="storage"></span></div><span id="legend">Each core is one set of docs. Taller holds more; each layer is a folder.</span></div>
+      <div id="floor"><div id="disk"><span id="gauge" aria-hidden="true"><span></span></span><span id="storage"></span></div><div id="safety"><span id="backup"></span> <button type="button" id="backup-now" class="plain">Back up now</button></div><span id="legend">Each core is one set of docs. Taller holds more; each layer is a folder.</span></div>
     </section>
     <section id="jobs" aria-live="polite" hidden></section>
     <section id="detail" class="window" aria-label="Selected docs" hidden></section>

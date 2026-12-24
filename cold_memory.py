@@ -788,6 +788,10 @@ def main():
     board.add_argument("--listen", default="127.0.0.1")
     board.add_argument("--port", type=int, default=8080)
     board.add_argument("--password-file", type=Path, required=True)
+    commands.add_parser("backup", help="save a checked copy of the catalog beside it")
+    commands.add_parser("backups", help="list the saved copies, newest first")
+    undo = commands.add_parser("restore", help="replace the catalog with a saved copy; the current one is saved first")
+    undo.add_argument("name", nargs="?", help="a name from backups; the newest if left out")
     commands.add_parser("list", help="list the stored sets of docs")
     commands.add_parser("serve-mcp", help="serve AI tools over MCP on standard input and output")
     commands.add_parser("upgrade", help="convert a catalog written by an older version")
@@ -813,6 +817,16 @@ def main():
             return
         if args.command == "serve-dashboard":
             sibling("cold_memory_dashboard").serve(db_path, args.listen, args.port, args.password_file)
+            return
+        if args.command in ("backup", "backups", "restore"):
+            saved, activity = sibling("cold_memory_backup"), sibling("cold_memory_activity")
+            if args.command == "backups":
+                output = {"backups": saved.stored(db_path)}
+            else:
+                with activity.one_change_at_a_time(db_path):
+                    output = saved.run(db_path, "command line") if args.command == "backup" else activity.record(
+                        db_path, "command line", "restore", "", "", lambda: saved.restore(db_path, args.name))
+            print(json.dumps(output))
             return
         if args.command == "list":
             print(json.dumps({"collections": list_collections(db_path)}, ensure_ascii=False))
