@@ -202,6 +202,13 @@ class SectionTest(Base):
         self.import_docs()
         self.assertEqual(self.find("magenta")["matches"][0]["title"], "notes.md")
 
+    def test_a_large_file_of_tiny_lines_is_skipped(self):
+        self.write("tiny.md", "# ab\n" * 400_000)
+        self.write("small.md", "x\n" * 400_000)  # under 1 MiB, as import allows
+        result = self.import_docs()
+        self.assertEqual(result["skipped"], [{"file": "tiny.md", "reason": "too many lines"}])
+        self.assertEqual(self.find("x")["matches"][0]["source"], "kit/small.md")
+
     def test_a_web_page_with_endless_blocks_is_skipped(self):
         self.write("big.html", "<p>x" * (cold_memory.MAX_FILE_LINES + 1))
         self.assertEqual(self.import_docs()["skipped"], [{"file": "big.html", "reason": "too many lines"}])

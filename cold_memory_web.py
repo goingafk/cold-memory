@@ -25,7 +25,7 @@ REQUEST_SECONDS = 120
 PAUSE = 0.2
 TRIES = 3
 SKIP_FILES = re.compile(r"\.(?!html?$)(?:[a-z][a-z0-9]{0,4}|7z)$", re.IGNORECASE)
-PAGE_FILE = re.compile(r"\.(?:html?|php|aspx?|md|txt)$", re.IGNORECASE)
+PAGE_FILE = re.compile(r"\.(?:[xs]?html?|php|aspx?|jsp|cfm|md|txt)$", re.IGNORECASE)
 
 
 def tls():
@@ -74,6 +74,8 @@ class PublicConnection(http.client.HTTPSConnection):
                 if number == len(addresses) - 1:
                     raise
         self.sock = self._context.wrap_socket(plain, server_hostname=self.host, do_handshake_on_connect=False)
+        if self.late:  # checked after the socket is visible, so the caller or this thread always closes it
+            raise OSError("took too long")
         self.sock.do_handshake()
 
 
@@ -250,5 +252,6 @@ def fetch(db_path, docs, version, url, get=get, pause=PAUSE, max_pages=MAX_PAGES
     crawl.read_rules()
     # Everything is downloaded first, so a slow site never holds the catalog's write lock.
     files = crawl.text_file() or list(crawl.pages())
-    result = cold_memory.import_collection(db_path, docs, version, files, lambda: url, (url, "", ""))
+    result = cold_memory.import_collection(db_path, docs, version, files, lambda: url, (url, "", ""),
+                                           partial=crawl.limited)
     return {**result, "limited": crawl.limited}

@@ -129,6 +129,14 @@ class PopularTest(Base):
             text = cold_memory.read_lines(self.db, "popular/Famous Person.md", "latest", 1, 20)["lines"]
             self.assertIn("A crimson newcomer.", [line["text"] for line in text])
 
+    def test_two_chosen_topics_never_share_one_file(self):
+        self.wiki.pages[110], self.wiki.pages[111] = ("Fire/Water", 1, "Slash topic."), ("Fire-Water", 1, "Dash topic.")
+        self.wiki.views.update({"Fire/Water": 400, "Fire-Water": 300})
+        self.update()
+        self.assertEqual([n for n in self.names() if "Fire" in n], ["Fire-Water (111).md", "Fire-Water.md"])
+        for word in ("slash topic", "dash topic"):
+            self.assertEqual(len(cold_memory.search(self.db, word, collection="popular", limit=1)["matches"]), 1)
+
     def test_names_are_looked_up_again_and_forgotten_ones_dropped(self):
         self.wiki.views["Coming_Soon"] = 400
         self.update()

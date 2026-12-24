@@ -21,7 +21,7 @@ MAX_LINE_CHARS = 1000
 # Folder and repository imports meet long one-line paragraphs and generated references.
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_FILE_LINE_CHARS = 10_000
-MAX_FILE_LINES = 1 << 20  # as many as the largest single import can hold
+MAX_FILE_LINES = 250_000  # for files over 1 MiB, to index them within a small container's memory
 BAD_NAME = re.compile(r"[\x00-\x1f\x7f]")
 # How often the dashboard downloads a set again, unless changed there. 0 means never.
 REFRESH_DAYS = 7
@@ -317,7 +317,7 @@ def readable(name, blob):
         body = blob.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise ValueError("not UTF-8 text") from None
-    if body.count("\n") > MAX_FILE_LINES:
+    if len(blob) > MAX_SOURCE_BYTES and body.count("\n") > MAX_FILE_LINES:
         raise ValueError("too many lines")
     if Path(name).suffix.lower() in HTML_SUFFIXES:
         page = ReadableText()
@@ -376,7 +376,8 @@ def in_collection(name):
     return "(source >= ? AND source < ?)", (name + "/", name + "0")
 
 
-def import_collection(db_path, name, version, files, origin, remote=(None, None, None), every=REFRESH_DAYS):
+def import_collection(db_path, name, version, files, origin, remote=(None, None, None), every=REFRESH_DAYS,
+                      partial=False):
     """Make name/version match files exactly, in one transaction. origin is called at the end.
 
     remote is the repository, folder and ref to refresh from, if there is one.
@@ -413,7 +414,7 @@ def import_collection(db_path, name, version, files, origin, remote=(None, None,
             counts["updated" if known else "added"] += 1
         if not seen:
             raise ValueError("no usable text files found; nothing was changed")
-        for source in stale.keys() - seen:
+        for source in () if partial else stale.keys() - seen:
             remove_document(db, source, version)
             counts["removed"] += 1
         kept = db.execute("SELECT refresh_days FROM collection WHERE name = ? AND version = ? AND repo IS NOT NULL",

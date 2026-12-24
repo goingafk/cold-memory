@@ -84,6 +84,23 @@ class WebTest(Base):
         tracemalloc.stop()
         self.assertLess(peak, 1_000_000)
 
+    def test_a_refresh_that_hits_the_limit_keeps_pages_it_did_not_reach(self):
+        base = "https://docs.example.com/"
+        text = "# One\n\namber\n\n# Two\n\nblue\n\n# Three\n\ncyan\n"
+        self.store({base + "llms-full.txt": text}, url=base)
+        result = self.store({base + "llms-full.txt": text.replace("amber", "violet")}, url=base, max_pages=2)
+        self.assertEqual((result["limited"], result["updated"], result["removed"]), (True, 1, 0))
+        self.assertEqual(self.sources(), ["one.md", "three.md", "two.md"])
+        self.assertEqual(self.store({base + "llms-full.txt": "# One\n\namber\n"}, url=base)["removed"], 2)
+
+    def test_an_address_of_a_page_means_the_folder_around_it(self):
+        base = "https://docs.example.com/manual/"
+        for page in ("index.jsp", "index.php", "start.html", "start.xhtml"):
+            with self.subTest(page=page):
+                self.store({base + page: PAGE.format("amber <a href='setup.html'>s</a>"),
+                            base + "setup.html": PAGE.format("blue")}, url=base + page)
+                self.assertIn("manual/setup.html", self.sources())
+
     def test_a_folder_with_a_dot_in_its_name_is_still_a_folder(self):
         base = "https://docs.example.com/manual/"
         self.store({base + "v3.0": f"-> {base}v3.0/", base + "llms-full.txt": "# Wrong\n\nviolet\n",
@@ -192,6 +209,22 @@ class WebTest(Base):
             done.wait(3)
             time.sleep(0.1)
             connect.assert_not_called()
+
+    def test_a_connection_that_opens_too_late_is_not_used(self):
+        done, context = threading.Event(), mock.MagicMock()
+
+        def slow(*args, **kwargs):
+            time.sleep(0.5)
+            done.set()
+            return mock.MagicMock()
+        found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
+        with mock.patch.object(web.socket, "getaddrinfo", return_value=found), mock.patch.object(web, "REQUEST_SECONDS", 0.2), \
+                mock.patch.object(web.socket, "create_connection", slow), mock.patch.object(web, "tls", return_value=context):
+            with self.assertRaisesRegex(OSError, "too long"):
+                web.get("https://docs.example.com/", 1000)
+            done.wait(3)
+            time.sleep(0.2)
+        context.wrap_socket.return_value.do_handshake.assert_not_called()
 
     def test_the_query_of_an_address_is_sent(self):
         ours, theirs = socket.socketpair()
