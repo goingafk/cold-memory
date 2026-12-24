@@ -299,7 +299,7 @@ function drawAdd() {
 function openAdd() {
   $("add-form").reset();
   $("add-error").textContent = "";
-  $("add-known").replaceChildren(...state.known.map((name) => el("option", { value: name, textContent: sentence(name) })));
+  $("add-known").replaceChildren(...state.known.map((name) => el("option", { value: name, textContent: name === "popular" ? "Popular topics (10,000 most looked up)" : sentence(name) })));
   drawAdd();
   $("add-dialog").showModal();
 }

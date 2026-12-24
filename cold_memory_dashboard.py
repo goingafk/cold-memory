@@ -21,6 +21,7 @@ import cold_memory
 import cold_memory_activity as activity
 import cold_memory_backup as backup
 import cold_memory_fetch
+import cold_memory_popular
 
 PAGES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
          "/app.css": ("app.css", "text/css")}
@@ -81,9 +82,11 @@ class Jobs:
         for item in cold_memory.list_collections(self.db_path):
             key = item["name"], item["version"]
             due = datetime.fromisoformat(item["imported_at"]) + timedelta(days=item["refresh_days"])
-            if not item["repo"] or not item["refresh_days"] or now < due:
+            more = item["repo"] == cold_memory_popular.REPO and cold_memory_popular.waiting(self.db_path)
+            if not item["repo"] or not item["refresh_days"] or now < due and not more:
                 continue
-            if time.monotonic() - self.tried.get(key, -RETRY_SECONDS) < RETRY_SECONDS:
+            pause = 60 if more else RETRY_SECONDS
+            if time.monotonic() - self.tried.get(key, -RETRY_SECONDS) < pause:
                 continue
             self.tried[key] = time.monotonic()
             self.download("schedule", *key, item["repo"], item["path"], item["ref"])
@@ -155,7 +158,7 @@ class Dashboard:
             item["bytes"] = sum(folder["bytes"] for folder in item["folders"])
         return {"sets": sets, "jobs": [dict(job) for job in self.jobs.shown],
                 "last_download": cold_memory_fetch.last_download(self.db_path),
-                "known": sorted(cold_memory_fetch.KNOWN), "activity": activity.recent(self.db_path),
+                "known": sorted([*cold_memory_fetch.KNOWN, "popular"]), "activity": activity.recent(self.db_path),
                 "searches": activity.searches(self.db_path), "backups": backup.stored(self.db_path),
                 "disk": {"total": disk.total, "free": disk.free,
                          "catalog": catalog}}

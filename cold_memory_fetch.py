@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 import cold_memory
 import cold_memory_activity as activity
+import cold_memory_popular
 import cold_memory_web
 
 # name: (repository, docs folder, ref for "latest", whether a version is also a branch name)
@@ -56,6 +57,8 @@ def resolve(docs, version, repo=None, path=None, ref=None):
     """Return (repository, ref, folder), accepting only plain GitHub names."""
     cold_memory.validate_collection(docs)
     cold_memory.validate_version(version)
+    if repo == cold_memory_popular.REPO or not repo and docs == "popular":
+        return cold_memory_popular.REPO, "", ""
     if repo and "://" in repo:
         if path or ref:
             raise ValueError("a website takes no path or ref; give the address of the docs folder itself")
@@ -102,6 +105,8 @@ def archive_files(archive, folder):
 
 def fetch(db_path, docs, version, repo=None, path=None, ref=None, opener=open_url):
     repo, ref, folder = resolve(docs, version, repo, path, ref)
+    if repo == cold_memory_popular.REPO:
+        return cold_memory_popular.fetch(db_path, docs, version)
     if "://" in repo:
         return cold_memory_web.fetch(db_path, docs, version, repo)
     try:

@@ -30,7 +30,8 @@ pct exec CTID -- /usr/local/sbin/cold-memory-dashboard --new-password
 pct exec CTID -- /usr/local/sbin/cold-memory-dashboard --off
 ```
 
-- Docs downloaded from GitHub are refreshed every 7 days while the dashboard is running. Change or stop this for each set.
+- Downloaded docs are refreshed every 7 days while the dashboard is running, and popular topics every day. Change or stop this for each set. An unchanged GitHub repository is noticed after a few kilobytes.
+- The catalog is backed up once a day if it changed, and the newest three copies are kept.
 - The activity list shows changes made by you, by an AI and by the schedule. It also lists what AIs searched for and did not find. Search text is kept in `activity.sqlite3` on the data volume, limited to the latest 5,000 events.
 - The page needs a password, but the connection is plain HTTP. Use it on a network you trust, or through a VPN or an HTTPS proxy. Do not forward its port to the internet.
 - Anywhere else, run `cold-memory serve-dashboard --password-file FILE`. It listens on `127.0.0.1:8080` unless told otherwise.
@@ -49,7 +50,24 @@ For a container, allow an SSH key first. That key can only start the AI tools: n
 pct exec CTID -- /usr/local/sbin/cold-memory-allow-key 'ssh-ed25519 AAAA... name'
 ```
 
-Search matches words within a line; it does not understand meaning. When no line holds every word, it returns lines sharing some of them, marked `partial`.
+Search finds the best section of each page and returns it with its heading and line numbers. It matches words, ignoring their endings; it does not understand meaning. `partial` means the best section holds only some of the words. On 80 questions written before this search was built, the right page came first for 31 of the 56 answerable ones and was in the top five for 43; matching single lines gave 17 and 35. That is a small test by the author, not a benchmark.
+
+## What it can store
+
+- **Ready-made sets** from GitHub, such as `python`, `flutter`, `react`, `docker` and `mdn`: `cold-memory fetch NAME`. Any other public repository: `--repo owner/name --path docs`.
+- **Docs websites**: `cold-memory fetch NAME --repo https://docs.example.com/`. It uses the site's `llms-full.txt` if there is one. Otherwise it reads up to 2,000 pages below that address, slowly, and obeys `robots.txt`. It connects only to public addresses, never to your own network. Pages that need JavaScript to show their text cannot be read.
+- **Popular topics**: `cold-memory fetch popular`. About 10,000 of the most-read English Wikipedia topics of the past year. Pages created since January 2025 come first, because a model is least likely to know them. It downloads in turns of a few minutes; the dashboard continues until it is complete. Each page names its source, licence (CC BY-SA 4.0) and dates. Tables and infoboxes are not included, and live facts such as weather or scores belong on the web.
+- **Your own files**: `import-dir`, or the dashboard.
+
+## Backups
+
+```bash
+cold-memory backup          # a checked copy, in store/backups
+cold-memory backups         # list them
+cold-memory restore [NAME]  # the newest if no name is given; the current catalog is saved first
+```
+
+These copies share a disk with the catalog, so they do not protect against losing that disk. Include the container in `vzdump` backups to another machine as well.
 
 ## Choose an install path
 
@@ -116,8 +134,11 @@ Text is stored once per document, compressed, and the search index refers to it 
 
 | Text | Original | Catalog, first format | Catalog now |
 | --- | ---: | ---: | ---: |
-| 1,198 Python source files | 20.0 MB | 121.2 MB (6.0x) | 20.8 MB (1.0x) |
-| 6 Python documentation pages | 213 KB | 913 KB (4.3x) | 279 KB (1.3x) |
+| 1,198 Python source files | 20.0 MB | 121.2 MB (6.0x) | not measured again |
+| 751 Python source files | 12.1 MB | not measured | 19.2 MB (1.6x) |
+| 512 Python documentation pages | 11.3 MB | not measured | 19.5 MB (1.7x) |
+
+The section index added in format 4 costs about 0.6 times the size of the text. Up to three backups need the same space again each, so plan for about seven times the text if you keep them on the same volume.
 
 ## Installer pattern
 

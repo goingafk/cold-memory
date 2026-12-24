@@ -371,7 +371,7 @@ def in_collection(name):
     return "(source >= ? AND source < ?)", (name + "/", name + "0")
 
 
-def import_collection(db_path, name, version, files, origin, remote=(None, None, None)):
+def import_collection(db_path, name, version, files, origin, remote=(None, None, None), every=REFRESH_DAYS):
     """Make name/version match files exactly, in one transaction. origin is called at the end.
 
     remote is the repository, folder and ref to refresh from, if there is one.
@@ -413,7 +413,7 @@ def import_collection(db_path, name, version, files, origin, remote=(None, None,
             counts["removed"] += 1
         kept = db.execute("SELECT refresh_days FROM collection WHERE name = ? AND version = ? AND repo IS NOT NULL",
                           (name, version)).fetchone()
-        days = (kept[0] if kept else REFRESH_DAYS) if remote[0] else 0
+        days = (kept[0] if kept else every) if remote[0] else 0
         db.execute("INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                    (name, version, origin(), datetime.now(timezone.utc).isoformat(timespec="seconds"), *remote, days))
     return {"status": "imported", "docs": name, "version": version, **counts,
