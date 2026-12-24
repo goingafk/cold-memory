@@ -94,6 +94,7 @@ def search_docs(db_path, query, docs=None, version=None, limit=5):
     found = find(db_path, query, docs, version, limit)
     activity.add(db_path, "ai", "search", docs or "", version or "", found["status"], query,
                  (time.monotonic() - start) * 1000)
+    activity.mark_used(db_path, [(match["source"], match["version"]) for match in found["matches"]])
     return found
 
 
@@ -110,6 +111,8 @@ def find(db_path, query, docs, version, limit):
 
 def read_docs(db_path, source, version, start=1, count=60):
     page = cold_memory.read_lines(db_path, source, version, start, count)
+    if page["status"] == "ok":
+        activity.mark_used(db_path, [(source, version)])
     for line in page["lines"]:
         shorten(line)
     return page

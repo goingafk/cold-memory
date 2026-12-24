@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 KEEP = 5000
+USED = "CREATE TABLE IF NOT EXISTS used (docs TEXT, version TEXT, times INTEGER, last TEXT, PRIMARY KEY (docs, version))"
 COLUMNS = ("id", "at", "actor", "action", "docs", "version", "status", "detail", "ms")
 SCHEMA = """CREATE TABLE IF NOT EXISTS event (
     id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, docs TEXT, version TEXT,
@@ -30,6 +31,25 @@ def add(db_path, actor, action, docs, version, status, detail="", ms=0):
             db.execute("DELETE FROM event WHERE id <= ?", (row - KEEP,))
     except (OSError, sqlite3.Error):
         pass
+
+
+def mark_used(db_path, sources):
+    """Count one use of each (source, version)'s set of docs. Never fails the answer it describes."""
+    try:
+        with closing(sqlite3.connect(log_path(db_path), timeout=0.5)) as db, db:
+            db.execute("PRAGMA synchronous = OFF")
+            db.execute(USED)
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            db.executemany("INSERT INTO used VALUES (?, ?, 1, ?) ON CONFLICT DO UPDATE SET times = times + 1, last = ?",
+                           [(docs, version, now, now) for docs, version in
+                            sorted({(source.partition("/")[0], version) for source, version in sources})])
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def used(db_path):
+    """Return {(docs, version): (times, last)} for every set an AI has had an answer from."""
+    return {row[:2]: row[2:] for row in query(db_path, "SELECT docs, version, times, last FROM used")}
 
 
 def summary(result):

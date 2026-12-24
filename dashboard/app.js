@@ -199,6 +199,7 @@ function drawDetail() {
     el("p", { className: "quiet" }, `Stored ${ago(item.imported_at)} from `, web
       ? el("a", { href: item.origin, target: "_blank", rel: "noreferrer", textContent: item.origin.split("/").slice(3, 5).join("/") })
       : item.origin.startsWith("uploaded") ? "uploaded files" : item.origin.startsWith("files imported") ? "files added one at a time" : item.origin),
+    el("p", { className: "quiet", textContent: item.used ? `AIs have used it ${plural(item.used, "time")}, last ${ago(item.last_used)}` : "No AI has used it yet" }),
     el("div", {}, el("label", { htmlFor: "edit-name", textContent: "Name" }), name),
     el("div", {}, el("label", { htmlFor: "edit-version", textContent: "Version" }), version),
     item.repo ? el("div", {}, el("label", { htmlFor: "edit-often", textContent: "Refresh automatically" }), often) : null,

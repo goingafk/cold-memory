@@ -274,6 +274,44 @@ class FetchTest(Base):
         self.assertEqual(listed["origin"], "https://github.com/owner/kit/tree/" + "c" * 40 + "/docs")
         self.assertEqual(cold_memory.search(self.db, "cyan")["matches"], [])
 
+    def test_an_unchanged_repository_is_not_downloaded_again(self):
+        import cold_memory_fetch as fetch
+        big = {"docs/a.md": b"amber\n", "docs/z.txt": "\n".join(os.urandom(40).hex() for _ in range(15000)).encode()}
+        reads = []
+
+        class Counted(io.BytesIO):
+            def read(self, size=-1):
+                data = super().read(size)
+                reads.append(len(data))
+                return data
+
+        def get(commit, **changed):
+            reads.clear()
+            return fetch.fetch(self.db, "kit", "1", repo="owner/kit", path="docs", ref="main",
+                               opener=lambda url: Counted(self.archive({**big, **changed}, commit).read()))
+
+        get("a" * 40)
+        full = sum(reads)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE collection SET imported_at = '2020-01-01T00:00:00+00:00', refresh_days = 30")
+        result = get("a" * 40)
+        self.assertEqual((result["added"], result["updated"], result["unchanged"]), (0, 0, 2))
+        self.assertLess(sum(reads), full / 10)
+        stored, = cold_memory.list_collections(self.db)
+        self.assertEqual((stored["imported_at"] > "2026", stored["refresh_days"]), (True, 30))
+        self.assertEqual(get("b" * 40, **{"docs/a.md": b"violet\n"})["updated"], 1)
+        self.assertEqual(len(cold_memory.search(self.db, "violet")["matches"]), 1)
+
+    def test_a_download_leaves_room_for_a_backup(self):
+        import cold_memory_fetch as fetch
+        from unittest import mock
+        self.write("a.md", "amber\n")
+        self.import_docs()
+        with mock.patch.object(fetch.shutil, "disk_usage", return_value=mock.Mock(free=3 * 1024 ** 3)), \
+                mock.patch.object(fetch, "catalog_bytes", return_value=5 * 1024 ** 3):
+            with self.assertRaisesRegex(ValueError, "room for a backup"):
+                fetch.run(self.db, "kit", "1", repo="owner/kit")
+
     def test_fetch_accepts_only_plain_github_names(self):
         import cold_memory_fetch as fetch
         for bad in ({"repo": "http://10.0.0.1/x"}, {"repo": "a/b/c"}, {"repo": "a/.."}, {"path": "../etc"},
@@ -294,7 +332,7 @@ class FetchTest(Base):
         import cold_memory_fetch as fetch
         good = lambda url: self.archive({"a.md": b"amber\n"})
         fetch.fetch(self.db, "kit", "1", repo="owner/kit", opener=good)
-        broken = io.BytesIO(self.archive({"a.md": os.urandom(50000)}).read()[:20000])
+        broken = io.BytesIO(self.archive({"a.md": os.urandom(50000)}, "d" * 40).read()[:20000])
         with self.assertRaises((OSError, EOFError, tarfile.TarError, ValueError)):
             fetch.fetch(self.db, "kit", "1", repo="owner/kit", opener=lambda url: broken)
         self.assertEqual(len(cold_memory.search(self.db, "amber")["matches"]), 1)
@@ -331,6 +369,19 @@ class McpTest(Base):
         self.assertEqual((found["status"], found["matches"][0]["line"]), ("ok", 2))
         page = json.loads(self.call("read_docs", source="kit/a.md", version="1")["content"][0]["text"])
         self.assertEqual(page["lines"][0]["text"], "Start")
+
+    def test_docs_an_ai_used_are_remembered_per_set_and_version(self):
+        import cold_memory_activity as activity
+        self.write("a.md", "Start\nThe amber switch\n")
+        self.import_docs("1")
+        self.import_docs("2")
+        self.assertEqual(activity.used(self.db), {})
+        self.call("search_docs", query="amber switch", version="2")
+        self.call("read_docs", source="kit/a.md", version="2")
+        self.call("search_docs", query="nothing like it")
+        (key, (times, last)), = activity.used(self.db).items()
+        self.assertEqual((key, times), (("kit", "2"), 2))
+        self.assertRegex(last, r"^\d{4}-")
 
     def test_miss_names_the_docs_that_are_stored(self):
         found = json.loads(self.call("search_docs", query="amber", docs="unreal")["content"][0]["text"])

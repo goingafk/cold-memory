@@ -144,8 +144,10 @@ class Dashboard:
         disk = shutil.disk_usage(self.db_path.parent)
         catalog = self.db_path.stat().st_size if self.db_path.exists() else 0
         sets = cold_memory.list_collections(self.db_path)
+        used = activity.used(self.db_path)
         for item in sets:
             item["folders"] = self.shape(item)
+            item["used"], item["last_used"] = used.get((item["name"], item["version"]), (0, None))
         # The search index is shared, so give each set its part of the file by the size of its text.
         share = catalog / max(1, sum(folder["bytes"] for item in sets for folder in item["folders"]))
         for item in sets:

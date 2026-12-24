@@ -20,6 +20,27 @@ KNOWN = {
     "supabase": ("supabase/supabase", "apps/docs/content", "master", False),
     "proxmox": ("proxmox/pve-docs", "", "master", False),
     "godot": ("godotengine/godot-docs", "", "master", True),
+    "dart": ("dart-lang/site-www", "src/content", "main", False),
+    "react": ("reactjs/react.dev", "src/content", "main", False),
+    "react-native": ("facebook/react-native-website", "docs", "main", False),
+    "nextjs": ("vercel/next.js", "docs", "canary", False),
+    "typescript": ("microsoft/TypeScript-Website", "packages/documentation/copy/en", "v2", False),
+    "nodejs": ("nodejs/node", "doc/api", "main", False),
+    "astro": ("withastro/docs", "src/content/docs/en", "main", False),
+    "vue": ("vuejs/docs", "src", "main", False),
+    "svelte": ("sveltejs/svelte", "documentation/docs", "main", False),
+    "tailwind": ("tailwindlabs/tailwindcss.com", "src/docs", "main", False),
+    "django": ("django/django", "docs", "main", False),
+    "fastapi": ("fastapi/fastapi", "docs/en/docs", "master", False),
+    "rust-book": ("rust-lang/book", "src", "main", False),
+    "git": ("git/git", "Documentation", "master", False),
+    "docker": ("docker/docs", "content", "main", False),
+    "kubernetes": ("kubernetes/website", "content/en/docs", "main", False),
+    "cloudflare": ("cloudflare/cloudflare-docs", "src/content/docs", "production", False),
+    "home-assistant": ("home-assistant/home-assistant.io", "source", "current", False),
+    "ollama": ("ollama/ollama", "docs", "main", False),
+    "flutterfire": ("firebase/flutterfire", "docs", "main", False),
+    "mdn": ("mdn/content", "files/en-us", "main", False),
 }
 LOCAL_ONLY = {
     "unreal": "Unreal's source is on GitHub only for accounts linked to Epic, so it cannot be fetched from here. On a "
@@ -83,10 +104,19 @@ def fetch(db_path, docs, version, repo=None, path=None, ref=None, opener=open_ur
                 commit = archive.pax_headers.get("comment", ref)
                 return f"https://github.com/{repo}/tree/{commit}" + (f"/{folder}" if folder else "")
 
-            return cold_memory.import_collection(db_path, docs, version, archive_files(archive, folder), origin,
-                                                 (repo, folder, ref))
+            remote = (repo, folder, ref)
+            # GitHub names the commit in the first bytes, so an unchanged set needs no more than those.
+            if re.fullmatch("[0-9a-f]{40}", archive.pax_headers.get("comment", "")):
+                current = cold_memory.confirm_collection(db_path, docs, version, origin(), remote)
+                if current:
+                    return current
+            return cold_memory.import_collection(db_path, docs, version, archive_files(archive, folder), origin, remote)
     except tarfile.TarError as exc:
         raise OSError(f"the download was incomplete or damaged: {exc}") from exc
+
+
+def catalog_bytes(db_path):
+    return sum(path.stat().st_size for path in db_path.parent.glob(db_path.name + "*"))
 
 
 def status_path(db_path):
@@ -113,8 +143,11 @@ def run(db_path, docs, version, repo=None, path=None, ref=None, wait=False, acto
     resolve(docs, version, repo, path, ref)
 
     def download():
-        if shutil.disk_usage(db_path.parent).free < MIN_FREE_BYTES:
+        free = shutil.disk_usage(db_path.parent).free
+        if free < MIN_FREE_BYTES:
             raise ValueError("less than 2 GiB free on the data volume; nothing was downloaded")
+        if free < catalog_bytes(db_path) * 1.2 + MIN_FREE_BYTES:
+            raise ValueError("the data volume would have no room for a backup of the docs; nothing was downloaded")
         return fetch(db_path, docs, version, repo, path, ref)
 
     def record(status, **detail):

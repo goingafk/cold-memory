@@ -404,6 +404,22 @@ def import_collection(db_path, name, version, files, origin, remote=(None, None,
             "skipped_count": len(skipped), "skipped": skipped[:50]}
 
 
+def confirm_collection(db_path, name, version, origin, remote):
+    """If this exact origin is already stored, note that it is still current and return its counts."""
+    if not db_path.exists():
+        return None
+    where, bounds = in_collection(name)
+    with closing(open_for_import(db_path)) as db, db:
+        found = db.execute("UPDATE collection SET imported_at = ? WHERE name = ? AND version = ? AND origin = ? "
+                           "AND repo = ? AND path = ? AND ref = ?",
+                           (datetime.now(timezone.utc).isoformat(timespec="seconds"), name, version, origin, *remote)).rowcount
+        files, = db.execute(f"SELECT count(*) FROM document WHERE {where} AND version = ?", (*bounds, version)).fetchone()
+    if not found or not files:
+        return None
+    return {"status": "imported", "docs": name, "version": version, "added": 0, "updated": 0, "unchanged": files,
+            "removed": 0, "skipped_count": 0, "skipped": []}
+
+
 def list_collections(db_path):
     if not db_path.exists():
         return []
