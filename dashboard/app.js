@@ -188,7 +188,8 @@ function drawDetail() {
   const choices = new Map([[0, "Never"], [1, "Every day"], [7, "Every week"], [30, "Every 30 days"]]);
   if (!choices.has(item.refresh_days)) choices.set(item.refresh_days, `Every ${item.refresh_days} days`);
   choices.forEach((textContent, value) => often.append(el("option", { value, textContent, selected: value === item.refresh_days })));
-  const web = item.origin.startsWith("https://github.com/");
+  const web = item.origin.startsWith("https://");
+  const github = item.origin.startsWith("https://github.com/");
   const form = el("form", { onsubmit: attempt(async () => {
     const saved = { docs: item.name, version: item.version, new_docs: name.value.trim(), new_version: version.value.trim(), refresh_days: Number(often.value) };
     await ask("/api/edit", saved);
@@ -197,7 +198,7 @@ function drawDetail() {
     notice("Changes saved");
   }) },
     el("p", { className: "quiet" }, `Stored ${ago(item.imported_at)} from `, web
-      ? el("a", { href: item.origin, target: "_blank", rel: "noreferrer", textContent: item.origin.split("/").slice(3, 5).join("/") })
+      ? el("a", { href: item.origin, target: "_blank", rel: "noreferrer", textContent: github ? item.origin.split("/").slice(3, 5).join("/") : item.origin.split("/")[2] })
       : item.origin.startsWith("uploaded") ? "uploaded files" : item.origin.startsWith("files imported") ? "files added one at a time" : item.origin),
     el("p", { className: "quiet", textContent: item.used ? `AIs have used it ${plural(item.used, "time")}, last ${ago(item.last_used)}` : "No AI has used it yet" }),
     el("div", {}, el("label", { htmlFor: "edit-name", textContent: "Name" }), name),
@@ -291,6 +292,7 @@ function drawAdd() {
   document.querySelectorAll("[data-kind]").forEach((node) => { node.hidden = !node.dataset.kind.split(" ").includes(kind); });
   $("add-note").textContent = kind === "pack" ? "A file made with Download a copy or the export command. A set with the same name and version is replaced."
     : kind === "files" ? "Text, Markdown, reStructuredText, AsciiDoc and HTML files, up to 32 MB at a time. A set with the same name and version is replaced."
+    : kind === "site" ? "Stores the pages under that address, up to 2,000, and refreshes them every week. Large sites can take half an hour."
     : "Downloads the whole set from GitHub, then refreshes it every week. You can change that afterwards.";
 }
 
@@ -323,6 +325,9 @@ $("add-form").onsubmit = async (event) => {
       if (chosen.reduce((sum, { file }) => sum + file.size, 0) > 30e6) throw new Error("that is over 32 MB; add it in smaller sets, or use import-dir on the server");
       const files = await Promise.all(chosen.map(async ({ file, name }) => ({ name, text: await file.text() })));
       await ask("/api/upload", { docs: $("add-name").value.trim(), version, files });
+    } else if (kind === "site") {
+      if (!$("add-site").value.trim()) throw new Error("enter the address of the docs, starting with https://");
+      await ask("/api/add", { docs: $("add-name").value.trim(), version, repo: $("add-site").value.trim() });
     } else if (kind === "repo") {
       if (!$("add-repo").value.trim()) throw new Error("enter the repository as owner/name");
       await ask("/api/add", { docs: $("add-name").value.trim(), version, repo: $("add-repo").value.trim(), path: $("add-path").value.trim(), ref: $("add-ref").value.trim() });

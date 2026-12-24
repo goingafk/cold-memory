@@ -1,0 +1,112 @@
+import socket
+from unittest import mock
+
+import cold_memory
+import cold_memory_fetch as fetch
+import cold_memory_web as web
+from tests.test_collections import Base
+
+PAGE = "<html><head><title>x</title></head><body><nav>menu</nav><aside>side</aside><main>{}</main></body></html>"
+
+
+class Site:
+    """Answers like web.get, from a dictionary of address to body, status or redirect."""
+
+    def __init__(self, pages):
+        self.pages, self.asked = pages, []
+
+    def __call__(self, url, limit):
+        self.asked.append(url)
+        found = self.pages.get(url, 404)
+        if isinstance(found, int):
+            return found, {}, b""
+        if found.startswith("-> "):
+            return 301, {"location": found[3:]}, b""
+        kind = "text/plain" if url.endswith(".txt") else "text/html; charset=utf-8"
+        return 200, {"content-type": kind}, found.encode()[:limit]
+
+
+class WebTest(Base):
+    def store(self, pages, url="https://docs.example.com/guide/", **kwargs):
+        self.site = Site(pages)
+        return web.fetch(self.db, "kit", "latest", url, get=self.site, pause=0, **kwargs)
+
+    def sources(self):
+        return [name for name, _ in cold_memory.list_files(self.db, "kit", "latest")]
+
+    def test_a_crawl_stays_in_its_folder_and_keeps_headings(self):
+        base = "https://docs.example.com"
+        result = self.store({
+            base + "/guide/": PAGE.format("<h1>Guide</h1><a href='start?x=1#top'>s</a><a href='/blog/'>b</a>"
+                                          "<a href='https://evil.example/guide/'>e</a><a href='mailto:a@b.c'>m</a>"),
+            base + "/guide/start": PAGE.format("<h2>Saving results</h2><p>Use the amber store.</p>"
+                                               "<pre># not a heading\n</pre>"),
+            base + "/blog/": PAGE.format("violet")})
+        self.assertEqual((result["added"], self.sources()), (2, ["guide/index.html", "guide/start.html"]))
+        self.assertEqual([u for u in self.site.asked if "evil" in u or "blog" in u], [])
+        hit = cold_memory.search(self.db, "save in the amber store")["matches"][0]
+        self.assertEqual((hit["title"], hit["source"]), ("Saving results", "kit/guide/start.html"))
+        self.assertEqual(cold_memory.search(self.db, "menu side")["matches"], [])
+        stored, = cold_memory.list_collections(self.db)
+        self.assertEqual((stored["origin"], stored["repo"], stored["refresh_days"]),
+                         (base + "/guide/", base + "/guide/", cold_memory.REFRESH_DAYS))
+
+    def test_robots_rules_are_obeyed(self):
+        base = "https://docs.example.com"
+        self.store({base + "/robots.txt": "User-agent: *\nDisallow: /guide/private",
+                    base + "/guide/": PAGE.format("amber <a href='private/a'>p</a>"),
+                    base + "/guide/private/a": PAGE.format("violet")})
+        self.assertNotIn(base + "/guide/private/a", self.site.asked)
+        with self.assertRaisesRegex(ValueError, "robots.txt"):
+            self.store({base + "/robots.txt": "User-agent: *\nDisallow: /", base + "/guide/": PAGE.format("amber")})
+
+    def test_a_ready_made_text_file_is_used_and_split_into_pages(self):
+        base = "https://docs.example.com/"
+        self.store({base + "llms-full.txt": "# First page\n\namber\n\n```\n# comment\n```\n\n# Second page\n\nviolet\n",
+                    base: PAGE.format("unused")}, url=base)
+        self.assertEqual(self.sources(), ["first-page.md", "second-page.md"])
+        self.assertNotIn(base, self.site.asked)
+
+    def test_a_web_page_served_in_place_of_the_text_file_is_ignored(self):
+        base = "https://docs.example.com/"
+        self.store({base + "llms-full.txt": "<!doctype html><html>not found</html>", base: PAGE.format("amber")}, url=base)
+        self.assertEqual(self.sources(), ["index.html"])
+
+    def test_a_passing_error_keeps_the_stored_pages(self):
+        base = "https://docs.example.com/guide/"
+        good = {base: PAGE.format("amber <a href='a'>a</a>"), base + "a": PAGE.format("violet")}
+        self.store(good)
+        with self.assertRaisesRegex(OSError, "503"):
+            self.store({**good, base + "a": 503})
+        self.assertEqual(len(self.sources()), 2)
+        self.store({**good, base + "a": 404})
+        self.assertEqual(self.sources(), ["guide/index.html"])
+
+    def test_page_limit_is_reported(self):
+        base = "https://docs.example.com/guide/"
+        links = "".join(f"<a href='p{n}'>x</a>" for n in range(20))
+        result = self.store({base: PAGE.format("amber" + links), **{f"{base}p{n}": PAGE.format("blue") for n in range(20)}},
+                            max_pages=5)
+        self.assertEqual((result["added"], result["limited"]), (5, True))
+
+    def test_redirects_may_not_leave_the_site(self):
+        base = "https://docs.example.com/guide/"
+        self.store({base: PAGE.format("amber <a href='a'>a</a><a href='b'>b</a>"), base + "a": "-> https://evil.example/x",
+                    base + "b": "-> /guide/c", base + "c": PAGE.format("violet")})
+        self.assertEqual(self.sources(), ["guide/c.html", "guide/index.html"])
+        self.assertNotIn("https://evil.example/x", self.site.asked)
+
+    def test_only_public_https_addresses_are_accepted(self):
+        for url in ("http://docs.example.com/", "https://user:pw@docs.example.com/", "https://docs.example.com:8006/",
+                    "https://192.168.1.10/", "https://[::1]/", "https://localhost/", "https://pve/", "file:///etc/passwd"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                fetch.resolve("kit", "latest", url)
+
+    def test_a_public_name_that_points_inside_the_home_network_is_refused(self):
+        for address in ("192.168.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "::ffff:10.0.0.1", "fd00::1"):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            found = [(family, socket.SOCK_STREAM, 6, "", (address, 443))]
+            with self.subTest(address=address), mock.patch.object(web.socket, "getaddrinfo", return_value=found), \
+                    mock.patch.object(web.socket, "create_connection", side_effect=AssertionError("connected")):
+                with self.assertRaisesRegex(ValueError, "not a public address"):
+                    web.get("https://docs.example.com/", 1000)

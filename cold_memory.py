@@ -253,19 +253,30 @@ class ReadableText(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.lines, self.line, self.skipping, self.pre = [], "", [], 0
+        self.prefix, self.main, self.main_lines = "", 0, []
 
     def end_line(self):
         text = self.line if self.pre else " ".join(self.line.split())
         if text.strip():
-            self.lines.append(text)
+            self.keep(self.prefix + text)
         self.line = ""
+
+    def keep(self, text):
+        self.lines.append(text)
+        if self.main:
+            self.main_lines.append(text)
 
     def handle_starttag(self, tag, attrs):
         if tag in self.SKIP:
             self.skipping.append(tag)
         elif tag in self.BLOCK:
             self.end_line()
-            self.pre += tag == "pre"
+            self.main += tag == "main"
+            if re.fullmatch("h[1-6]", tag):
+                self.prefix = "#" * int(tag[1]) + " "
+            if tag == "pre":
+                self.keep("```")
+                self.pre += 1
         elif tag in ("td", "th"):
             self.line += " "
 
@@ -274,7 +285,11 @@ class ReadableText(HTMLParser):
             del self.skipping[self.skipping.index(tag):]
         elif tag in self.BLOCK:
             self.end_line()
-            self.pre = max(0, self.pre - (tag == "pre"))
+            self.prefix = ""
+            if tag == "pre" and self.pre:
+                self.pre -= 1
+                self.keep("```")
+            self.main = max(0, self.main - (tag == "main"))
 
     def handle_data(self, data):
         if self.skipping:
@@ -302,7 +317,8 @@ def readable(name, blob):
         page.feed(body)
         page.close()
         page.end_line()
-        body = "\n".join(page.lines)
+        # A page that marks its main part gives only that, without menus and sidebars.
+        body = "\n".join(page.main_lines or page.lines)
     body = "\n".join(line.removesuffix("\r") for line in body.split("\n"))
     lines = numbered_lines(body)
     if not lines:
@@ -785,10 +801,10 @@ def main():
     folder.add_argument("--include", action="append", default=[], metavar=".EXT",
                         help="also read this type of text file, such as .h; can be repeated")
     folder.add_argument("path", type=Path)
-    fetch = commands.add_parser("fetch", help="download a complete set of docs from GitHub (uses the internet)")
+    fetch = commands.add_parser("fetch", help="download a complete set of docs from GitHub or a website (uses the internet)")
     fetch.add_argument("docs", help="a known name such as python, or any name together with --repo")
     fetch.add_argument("--version", default="latest")
-    fetch.add_argument("--repo", help="GitHub owner/name")
+    fetch.add_argument("--repo", help="GitHub owner/name, or the https:// address of a docs website")
     fetch.add_argument("--path", help="docs folder inside the repository")
     fetch.add_argument("--ref", help="branch, tag or commit")
     pack = commands.add_parser("export", help="write a set of docs to a new, self-contained catalog file")

@@ -50,12 +50,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "add_docs",
-     "description": "Download a complete documentation set from GitHub and store it for offline use. Also refreshes "
+     "description": "Download a complete documentation set from GitHub or a docs website and store it for offline use. Also refreshes "
                     "a stored set. Known names: " + ", ".join(sorted(cold_memory_fetch.KNOWN)) + ". For anything "
-                    "else give the official repository and its docs folder.",
+                    "else give the official repository and its docs folder, or the docs website if there is no repository.",
      "inputSchema": {"type": "object", "required": ["docs"], "properties": {
          "docs": text("short name, such as python"),
-         "version": text("version, or latest (default)"), "repo": text("GitHub owner/name"),
+         "version": text("version, or latest (default)"), "repo": text("GitHub owner/name, or the https:// address of a docs website"),
          "path": text("docs folder inside the repository"), "ref": text("branch, tag or commit")}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
 ]

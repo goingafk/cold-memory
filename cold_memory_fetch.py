@@ -1,4 +1,4 @@
-"""Download complete documentation sets from GitHub. The only part that uses the internet."""
+"""Download complete documentation sets, from GitHub or a docs website."""
 
 from contextlib import closing
 import json
@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 import cold_memory
 import cold_memory_activity as activity
+import cold_memory_web
 
 # name: (repository, docs folder, ref for "latest", whether a version is also a branch name)
 KNOWN = {
@@ -55,6 +56,10 @@ def resolve(docs, version, repo=None, path=None, ref=None):
     """Return (repository, ref, folder), accepting only plain GitHub names."""
     cold_memory.validate_collection(docs)
     cold_memory.validate_version(version)
+    if repo and "://" in repo:
+        if path or ref:
+            raise ValueError("a website takes no path or ref; give the address of the docs folder itself")
+        return cold_memory_web.validate(repo), "", ""
     if not repo:
         if docs in LOCAL_ONLY:
             raise ValueError(LOCAL_ONLY[docs])
@@ -97,6 +102,8 @@ def archive_files(archive, folder):
 
 def fetch(db_path, docs, version, repo=None, path=None, ref=None, opener=open_url):
     repo, ref, folder = resolve(docs, version, repo, path, ref)
+    if "://" in repo:
+        return cold_memory_web.fetch(db_path, docs, version, repo)
     try:
         with closing(opener(f"https://codeload.github.com/{repo}/tar.gz/{ref}")) as response, \
                 tarfile.open(fileobj=response, mode="r|gz") as archive:

@@ -1,0 +1,192 @@
+"""Store documentation from a public website: its own text file for AIs if it has one, else a small, polite crawl."""
+
+from collections import deque
+from html.parser import HTMLParser
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+import time
+from pathlib import Path
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.robotparser import RobotFileParser
+
+import cold_memory
+
+AGENT = "cold-memory"
+MAX_PAGES = 2000
+MAX_BYTES = 60 * 1024 * 1024  # held in memory, and the container may have only 512 MiB
+MAX_SECONDS = 1800
+PAUSE = 0.2
+TRIES = 3
+SKIP_FILES = re.compile(r"\.(?!html?$)[a-z0-9]{1,5}$", re.IGNORECASE)
+
+
+def tls():
+    context = ssl.create_default_context()
+    system = Path("/etc/ssl/cert.pem")
+    if not context.get_ca_certs() and system.exists():  # python.org builds on macOS ship without certificates
+        context.load_verify_locations(system)
+    return context
+
+
+def validate(url):
+    """Return the address of a public docs site in plain form, or raise ValueError."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or parts.username or parts.password or parts.port not in (None, 443) or len(url) > 500:
+        raise ValueError("a docs site needs a plain https:// address")
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]", host):
+        raise ValueError("a docs site needs a public host name, not an IP address or a local name")
+    return urlunsplit(("https", host, quote(unquote(parts.path or "/"), safe="/%:@!$&'()*+,;=~-._"), "", ""))
+
+
+class PublicConnection(http.client.HTTPSConnection):
+    """Connects only to public addresses, checked on the very address used, so a name cannot switch in between."""
+
+    def connect(self):
+        found = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        addresses = [entry[4][0] for entry in found]
+        for address in addresses:
+            ip = ipaddress.ip_address(address)
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError(f"{self.host} is not a public address")
+        for number, address in enumerate(addresses):
+            try:
+                plain = socket.create_connection((address, self.port), self.timeout)
+                break
+            except OSError:
+                if number == len(addresses) - 1:
+                    raise
+        self.sock = self._context.wrap_socket(plain, server_hostname=self.host)
+
+
+def get(url, limit):
+    """Return (status, headers, up to limit bytes) for one address, without following redirects."""
+    parts = urlsplit(url)
+    link = PublicConnection(parts.hostname, 443, timeout=30, context=tls())
+    try:
+        link.request("GET", parts.path or "/", headers={"User-Agent": AGENT, "Accept": "text/html,text/plain,text/markdown"})
+        reply = link.getresponse()
+        return reply.status, {name.lower(): value for name, value in reply.getheaders()}, reply.read(limit)
+    except http.client.HTTPException as exc:
+        raise OSError(f"{url}: {exc or type(exc).__name__}") from exc
+    finally:
+        link.close()
+
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.found += [value for name, value in attrs if name == "href" and value]
+
+
+def split_pages(text):
+    """Split one long text file into (name, bytes) pages at its top-level headings."""
+    pages, current, fenced, used = [], [], False, {}
+    for line in text.split("\n"):
+        if cold_memory.FENCE.match(line):
+            fenced = not fenced
+        if line.startswith("# ") and not fenced and any(kept.strip() for kept in current):
+            pages.append(current)
+            current = []
+        current.append(line)
+    for page in [*pages, current]:
+        first = next((line for line in page if line.strip()), "")
+        slug = re.sub(r"[^a-z0-9]+", "-", first.lstrip("# ").lower()).strip("-")[:80] or "page"
+        used[slug] = used.get(slug, 0) + 1
+        name = slug if used[slug] == 1 else f"{slug}-{used[slug]}"
+        yield f"{name}.md", "\n".join(page).encode("utf-8")
+
+
+class Crawl:
+    def __init__(self, url, get, pause, max_pages):
+        self.url, self.get, self.pause, self.max_pages = url, get, pause, max_pages
+        self.host, self.scope = urlsplit(url).netloc, urlsplit(url).path.rpartition("/")[0] + "/"
+        self.limited, self.robots, self.deadline = False, RobotFileParser(), time.monotonic() + MAX_SECONDS
+
+    def ask(self, url, limit=cold_memory.MAX_FILE_BYTES + 1):
+        """Fetch one address, trying again after a passing error. Return (status, headers, body)."""
+        for attempt in range(TRIES):
+            time.sleep(self.pause * (1 + 10 * attempt))
+            try:
+                status, headers, body = self.get(url, limit)
+            except OSError as exc:
+                problem = f"{url}: {exc}"
+                continue
+            if status != 429 and status < 500:
+                return status, headers, body
+            problem = f"{url} answered {status}"
+        raise OSError(f"{problem}; nothing was changed")
+
+    def allowed(self, url):
+        return self.robots.can_fetch(AGENT, url)
+
+    def read_rules(self):
+        status, _, body = self.ask(f"https://{self.host}/robots.txt", 512 * 1024)
+        self.robots.parse(body.decode("utf-8", "replace").splitlines() if status == 200 else [])
+        if not self.allowed(self.url):
+            raise ValueError("the site's robots.txt does not allow this")
+        self.pause = max(self.pause, min(float(self.robots.crawl_delay(AGENT) or 0), 10))
+
+    def text_file(self):
+        url = urljoin(self.url, "llms-full.txt")
+        if not self.allowed(url):
+            return None
+        status, headers, body = self.ask(url, MAX_BYTES + 1)
+        text = body.decode("utf-8", "replace") if status == 200 and len(body) <= MAX_BYTES else ""
+        if "html" in headers.get("content-type", "") or text.lstrip()[:1] in ("", "<"):
+            return None
+        return list(split_pages(text))
+
+    def inside(self, base, link):
+        """Return the plain address of a link that belongs to these docs, or None."""
+        try:
+            parts = urlsplit(urljoin(base, link.strip()))
+            url = validate(urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")))
+        except ValueError:
+            return None
+        path = urlsplit(url).path
+        keep = urlsplit(url).netloc == self.host and path.startswith(self.scope) and not SKIP_FILES.search(path)
+        return url if keep and self.allowed(url) else None
+
+    def pages(self):
+        waiting, seen, names, total = deque([self.url]), {self.url}, set(), 0
+        while waiting:
+            if len(names) >= self.max_pages or total > MAX_BYTES or time.monotonic() > self.deadline:
+                self.limited = True
+                return
+            url = waiting.popleft()
+            status, headers, body = self.ask(url)
+            links = Links()
+            if status in (301, 302, 303, 307, 308):
+                links.found = [headers.get("location", "")]
+            elif status == 200 and "html" in headers.get("content-type", ""):
+                links.feed(body.decode("utf-8", "replace"))
+                path = unquote(urlsplit(url).path).strip("/")
+                name = re.sub(r"\.html?$", "", path + "/index" if url.endswith("/") and path else path or "index") + ".html"
+                if name not in names and ".." not in name:
+                    names.add(name)
+                    total += len(body)
+                    yield name, body
+            for link in links.found:
+                target = self.inside(url, link)
+                if target and target not in seen:
+                    seen.add(target)
+                    waiting.append(target)
+
+
+def fetch(db_path, docs, version, url, get=get, pause=PAUSE, max_pages=MAX_PAGES):
+    url = validate(url)
+    crawl = Crawl(url, get, pause, max_pages)
+    crawl.read_rules()
+    # Everything is downloaded first, so a slow site never holds the catalog's write lock.
+    files = crawl.text_file() or list(crawl.pages())
+    result = cold_memory.import_collection(db_path, docs, version, files, lambda: url, (url, "", ""))
+    return {**result, "limited": crawl.limited}
