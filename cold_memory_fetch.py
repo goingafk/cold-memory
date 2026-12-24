@@ -22,8 +22,9 @@ KNOWN = {
     "godot": ("godotengine/godot-docs", "", "master", True),
 }
 LOCAL_ONLY = {
-    "unreal": "Unreal docs are not on GitHub. Epic ships them with the engine install: unpack the archives in "
-              "Engine/Documentation/Builds, then run cold-memory import-dir --source unreal --version <version> <folder>",
+    "unreal": "Unreal's source is on GitHub only for accounts linked to Epic, so it cannot be fetched from here. On a "
+              "computer with access, import the engine's headers with cold-memory import-dir --include .h, then export "
+              "them and add the file in the dashboard",
 }
 MIN_FREE_BYTES = 2 * 1024 ** 3
 SAFE_PATH = re.compile(r"[A-Za-z0-9_][\w.-]*(?:/[\w.-]+)*")

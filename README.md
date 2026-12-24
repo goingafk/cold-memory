@@ -15,8 +15,9 @@ cold-memory export --source python python-pack.sqlite3
 - `fetch` knows `flutter`, `godot`, `proxmox`, `python` and `supabase`; anything else needs its GitHub repository. Running it again refreshes the set. It contacts only `codeload.github.com` and unpacks nothing to disk.
 - `import-dir` reads `.txt`, `.md`, `.mdx`, `.markdown`, `.rst`, `.adoc` and `.html` files in every subfolder. HTML is reduced to its visible text, so its line numbers refer to that text. Hidden files and symbolic links are ignored; files it cannot use are reported.
 - Both make the stored set match the source exactly in one transaction: changed files are updated and missing ones removed. A failure keeps the previous set. Documents stored with `import` under the same name and version (`python/...`) count as part of the set.
-- `export` writes a self-contained catalog holding only the chosen docs. Put it in an empty data directory as `catalog.sqlite3` to use it elsewhere.
-- Unreal Engine docs are not on GitHub. Epic ships them inside the engine install; unpack `Engine/Documentation/Builds` and use `import-dir`.
+- `export` writes a self-contained catalog holding only the chosen docs. Add it to another Cold Memory with `import-pack FILE`, or in the dashboard under "A Cold Memory file".
+- `import-dir --include .h` also reads another type of text file; repeat it for more types.
+- Unreal Engine's source is on GitHub only for accounts linked to Epic, so `fetch` cannot download it. Clone it yourself, import the public headers with `--include .h`, and keep the result private: Epic's licence applies. The HTML archives in `Engine/Documentation/Builds` can be out of date: the ones shipped with 5.9 describe 5.2 and 5.3.
 - Downloaded docs keep their own licences. Check them before sharing an export.
 
 ## Dashboard

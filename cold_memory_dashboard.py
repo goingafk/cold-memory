@@ -26,6 +26,7 @@ PAGES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascrip
 FOLDER = Path(__file__).resolve().parent / "dashboard"
 MAX_BODY = 32 * 1024 * 1024
 MAX_QUEUED = 20
+MAX_PACK = 4 * 1024 ** 3
 SESSION_SECONDS = 30 * 24 * 3600
 RETRY_SECONDS = 6 * 3600
 FAILURES = (OSError, EOFError, ValueError, sqlite3.Error, zlib.error)
@@ -186,6 +187,30 @@ class Dashboard:
         self.jobs.change("upload", docs, version, lambda: cold_memory.import_collection(
             self.db_path, docs, version, sorted(ready.items()), lambda: "uploaded in the dashboard"))
 
+    def add_pack(self, stream, length):
+        if length > min(MAX_PACK, shutil.disk_usage(self.db_path.parent).free // 3):
+            raise ValueError("not enough free space for that file")
+        handle, name = tempfile.mkstemp(prefix=".pack-", dir=self.db_path.parent)
+        path = Path(name)
+        try:
+            with open(handle, "wb") as target:
+                while length and (block := stream.read(min(length, 1 << 20))):
+                    target.write(block)
+                    length -= len(block)
+            if length:
+                raise ValueError("the upload was cut short")
+            docs, version = cold_memory.pack_label(path)
+
+            def work():
+                try:
+                    return cold_memory.import_pack(self.db_path, path)
+                finally:
+                    path.unlink(missing_ok=True)
+            self.jobs.change("upload", docs, version, work)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+
     def refresh(self, body):
         item = self.stored(body)
         if not item["repo"]:
@@ -290,7 +315,22 @@ class Handler(BaseHTTPRequestHandler):
             with pack.open("rb") as handle:
                 shutil.copyfileobj(handle, self.wfile)
 
+    def receive_pack(self):
+        self.close_connection = True
+        if not self.signed_in():
+            return self.reply(401, {"error": "sign in first"})
+        length = self.headers.get("Content-Length", "")
+        if self.headers.get_content_type() != "application/octet-stream" or not length.isdecimal():
+            return self.reply(415, {"error": "expected a Cold Memory file"})
+        try:
+            self.server.app.add_pack(self.rfile, int(length))
+            self.reply(202, {"status": "queued"})
+        except FAILURES as exc:
+            self.reply(400, {"error": str(exc)})
+
     def do_POST(self):
+        if self.path == "/api/pack":  # needs a preflight across sites too, like JSON
+            return self.receive_pack()
         # Browsers cannot send JSON across sites without asking first, so this also stops forged requests.
         if self.headers.get_content_type() != "application/json":
             self.close_connection = True
@@ -341,6 +381,8 @@ def create(db_path, listen, port, password):
 def serve(db_path, listen, port, password_file):
     with closing(cold_memory.open_for_import(db_path)):
         pass
+    for leftover in db_path.parent.glob(".pack-*"):
+        leftover.unlink()
     server = create(db_path, listen, port, password_file.read_text("utf-8").strip())
     server.app.jobs.start()
     print(f"Dashboard on http://{listen}:{port}", file=sys.stderr, flush=True)

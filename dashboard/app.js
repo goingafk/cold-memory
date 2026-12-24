@@ -15,6 +15,10 @@ function el(tag, props = {}, ...children) {
 async function ask(path, body) {
   const options = body === undefined ? {} :
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  return send(path, options);
+}
+
+async function send(path, options) {
   let reply;
   try { reply = await fetch(path, options); } catch { throw new Error("Cold Memory is not answering. Check that it is running."); }
   const data = await reply.json();
@@ -281,7 +285,8 @@ $("search").onsubmit = attempt(async () => {
 function drawAdd() {
   const kind = new FormData($("add-form")).get("kind");
   document.querySelectorAll("[data-kind]").forEach((node) => { node.hidden = !node.dataset.kind.split(" ").includes(kind); });
-  $("add-note").textContent = kind === "files" ? "Text, Markdown, reStructuredText, AsciiDoc and HTML files, up to 32 MB at a time. A set with the same name and version is replaced."
+  $("add-note").textContent = kind === "pack" ? "A file made with Download a copy or the export command. A set with the same name and version is replaced."
+    : kind === "files" ? "Text, Markdown, reStructuredText, AsciiDoc and HTML files, up to 32 MB at a time. A set with the same name and version is replaced."
     : "Downloads the whole set from GitHub, then refreshes it every week. You can change that afterwards.";
 }
 
@@ -301,7 +306,12 @@ $("add-form").onsubmit = async (event) => {
   try {
     const kind = new FormData($("add-form")).get("kind");
     const version = $("add-version").value.trim() || "latest";
-    if (kind === "files") {
+    if (kind === "pack") {
+      const [file] = $("add-pack").files;
+      if (!file) throw new Error("choose a Cold Memory file, ending in .sqlite3");
+      $("add-submit").textContent = "Uploading";
+      await send("/api/pack", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
+    } else if (kind === "files") {
       const chosen = [...$("add-folder").files, ...$("add-files").files].map((file) =>
         ({ file, name: file.webkitRelativePath ? file.webkitRelativePath.split("/").slice(1).join("/") : file.name }))
         .filter(({ name }) => TEXT_FILE.test(name) && !name.split("/").some((part) => part.startsWith(".")));
@@ -321,6 +331,7 @@ $("add-form").onsubmit = async (event) => {
     $("add-error").textContent = sentence(error.message);
   } finally {
     $("add-submit").disabled = false;
+    $("add-submit").textContent = "Add docs";
   }
 };
 

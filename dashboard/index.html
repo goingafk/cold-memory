@@ -51,6 +51,7 @@
       <label><input type="radio" name="kind" value="known" checked> Ready to download</label>
       <label><input type="radio" name="kind" value="repo"> Another GitHub repository</label>
       <label><input type="radio" name="kind" value="files"> Files on this computer</label>
+      <label><input type="radio" name="kind" value="pack"> A Cold Memory file</label>
     </fieldset>
     <div data-kind="known"><label for="add-known">Docs</label><select id="add-known"></select></div>
     <div data-kind="repo files"><label for="add-name">Name</label><input id="add-name" placeholder="kit" maxlength="80"></div>
@@ -59,7 +60,8 @@
     <div data-kind="repo"><label for="add-ref">Branch or tag (optional)</label><input id="add-ref" placeholder="main"></div>
     <div data-kind="files"><label for="add-folder">Choose a folder</label><input id="add-folder" type="file" webkitdirectory></div>
     <div data-kind="files"><label for="add-files">Or choose files</label><input id="add-files" type="file" multiple accept=".txt,.md,.mdx,.markdown,.rst,.adoc,.html,.htm"></div>
-    <div><label for="add-version">Version</label><input id="add-version" value="latest" maxlength="120"></div>
+    <div data-kind="pack"><label for="add-pack">Choose the file</label><input id="add-pack" type="file" accept=".sqlite3"></div>
+    <div data-kind="known repo files"><label for="add-version">Version</label><input id="add-version" value="latest" maxlength="120"></div>
     <p id="add-note" class="quiet"></p>
     <p id="add-error" role="alert"></p>
     <div class="actions"><button class="primary" id="add-submit">Add docs</button><button type="button" class="plain" data-close>Cancel</button></div>

@@ -99,6 +99,22 @@ class DashboardTest(Base):
         self.assertEqual({p.name.split(".sqlite3")[0] for p in self.data.iterdir()},
                          {"catalog", "activity", "fetch.lock"})
 
+    def test_a_downloaded_copy_can_be_added_back(self):
+        self.import_docs("1")
+        self.sign_in()
+        pack = self.ask("GET", "/api/export?docs=kit&version=1")
+        self.ask("POST", "/api/remove", {"docs": "kit", "version": "1"}, status=202)
+        self.settle()
+        self.ask("POST", "/api/pack", pack, status=202, kind="application/octet-stream")
+        state = self.settle()
+        self.assertEqual([(s["name"], s["files"]) for s in state["sets"]], [("kit", 2)])
+        self.assertEqual(state["activity"][0]["action"], "upload")
+        self.ask("POST", "/api/pack", b"junk" * 500, status=400, kind="application/octet-stream")
+        self.ask("POST", "/api/pack", pack, status=415, kind="text/plain")
+        self.cookie = ""
+        self.ask("POST", "/api/pack", pack, status=401, kind="application/octet-stream")
+        self.assertEqual([p.name for p in self.data.iterdir() if "pack" in p.name], [])
+
     def test_renaming_onto_another_set_is_refused(self):
         self.import_docs("1")
         self.import_docs("2")

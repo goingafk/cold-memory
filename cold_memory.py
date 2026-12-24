@@ -248,19 +248,22 @@ def readable(name, blob):
     return body
 
 
-def is_text_file(name):
-    return Path(name).suffix.lower() in TEXT_SUFFIXES | HTML_SUFFIXES
+def is_text_file(name, include=()):
+    return Path(name).suffix.lower() in {*TEXT_SUFFIXES, *HTML_SUFFIXES, *include}
 
 
-def folder_files(folder):
+def folder_files(folder, include=()):
     """Yield (relative name, bytes) for text files, without hidden files or symbolic links."""
     if not folder.is_dir():
         raise ValueError(f"{folder} is not a folder")
+    include = {suffix.lower() for suffix in include}
+    if not all(re.fullmatch(r"\.[a-z0-9]{1,20}", suffix) for suffix in include):
+        raise ValueError("file types to include look like endings, such as .h")
     for parent, folders, names in os.walk(folder):
         folders[:] = sorted(name for name in folders if not name.startswith("."))
         for name in sorted(names):
             path = Path(parent, name)
-            if not name.startswith(".") and is_text_file(name) and not path.is_symlink():
+            if not name.startswith(".") and is_text_file(name, include) and not path.is_symlink():
                 with path.open("rb") as handle:
                     yield path.relative_to(folder).as_posix(), handle.read(MAX_FILE_BYTES + 1)
 
@@ -429,6 +432,70 @@ def export_collection(db_path, name, version, target):
     return {"status": "exported", "files": files, "bytes": target.stat().st_size}
 
 
+def pack_label(path):
+    """Return the name and version a pack should be listed under, or raise if it is not a pack."""
+    try:
+        with closing(open_for_reading(path)) as pack:
+            held = pack.execute("SELECT name, version FROM collection").fetchall() if catalog_format(pack) else []
+    except sqlite3.Error as exc:
+        raise ValueError(f"this is not a current Cold Memory file: {exc}") from exc
+    if not held:
+        raise ValueError("this file holds no docs")
+    for name, version in held:
+        if not isinstance(name, str) or not isinstance(version, str):
+            raise ValueError("this file is damaged")
+        validate_collection(name)
+        validate_version(version)
+    return held[0] if len(held) == 1 else (f"{len(held)} sets", "from a file")
+
+
+def unpacked(source, revision, packed):
+    """Return a pack's stored text, trusting nothing about it."""
+    if not isinstance(packed, bytes) or not re.fullmatch("[0-9a-f]{64}", str(revision)):
+        raise ValueError(f"{source} is damaged")
+    reader = zlib.decompressobj()
+    blob = reader.decompress(packed, MAX_FILE_BYTES + 1)
+    if not reader.eof or len(blob) > MAX_FILE_BYTES:
+        raise ValueError(f"{source} is damaged or over 8 MiB")
+    return readable("stored.txt", blob)
+
+
+def import_pack(db_path, path):
+    """Copy every set of docs in a pack, replacing sets with the same name and version, in one transaction."""
+    pack_label(path)
+    files = total = 0
+    with closing(open_for_reading(path)) as pack, closing(open_for_import(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for name, version, origin, when, repo, folder, ref, days in pack.execute("SELECT * FROM collection").fetchall():
+            where, bounds = in_collection(name)
+            for source, in db.execute(f"SELECT source FROM document WHERE {where} AND version = ?",
+                                      (*bounds, version)).fetchall():
+                remove_document(db, source, version)
+            for source, revision, packed in pack.execute(
+                    f"SELECT source, revision, body FROM document WHERE {where} AND version = ?", (*bounds, version)):
+                if not isinstance(source, str) or len(source) > 400:
+                    raise ValueError("this file is damaged")
+                body = unpacked(source, revision, packed)
+                total += len(body)
+                if total > MAX_COLLECTION_BYTES:
+                    raise ValueError("this file holds over 2 GiB of text")
+                add_document(db, source, version, revision, body)
+                files += 1
+            try:
+                sibling("cold_memory_fetch").resolve(name, version, repo or "", folder, ref)
+                remote = (repo, folder, ref, days if type(days) is int and 0 <= days <= 365 else REFRESH_DAYS)
+                if not repo:
+                    remote = (None, None, None, 0)
+            except (TypeError, ValueError):
+                remote = (None, None, None, 0)
+            datetime.fromisoformat(when)
+            db.execute("INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (name, version, str(origin)[:500], when, *remote))
+        if not files:
+            raise ValueError("nothing to import; the file holds no documents for its docs")
+    return {"status": "imported", "files": files}
+
+
 def recall_rows(db, version, terms, symbol, *, prose=True, name=None, limit=3, loose=False):
     # Quote literal tokens so punctuation cannot change MATCH syntax.
     match = (" OR " if loose else " AND ").join(f'"{term}"' for term in terms)
@@ -581,6 +648,8 @@ def main():
     folder = commands.add_parser("import-dir", help="make a named set of docs match a local folder")
     folder.add_argument("--source", required=True, help="name for the docs, such as python")
     folder.add_argument("--version", required=True)
+    folder.add_argument("--include", action="append", default=[], metavar=".EXT",
+                        help="also read this type of text file, such as .h; can be repeated")
     folder.add_argument("path", type=Path)
     fetch = commands.add_parser("fetch", help="download a complete set of docs from GitHub (uses the internet)")
     fetch.add_argument("docs", help="a known name such as python, or any name together with --repo")
@@ -592,6 +661,8 @@ def main():
     pack.add_argument("--source", required=True)
     pack.add_argument("--version")
     pack.add_argument("path", type=Path)
+    unpack = commands.add_parser("import-pack", help="add the docs from a file written by export")
+    unpack.add_argument("path", type=Path)
     remove = commands.add_parser("remove", help="delete a stored set of docs")
     remove.add_argument("--source", required=True)
     remove.add_argument("--version", required=True)
@@ -628,12 +699,16 @@ def main():
         if args.command == "list":
             print(json.dumps({"collections": list_collections(db_path)}, ensure_ascii=False))
             return
+        if args.command == "import-pack":
+            print(json.dumps(sibling("cold_memory_activity").record(
+                db_path, "command line", "import", *pack_label(args.path), lambda: import_pack(db_path, args.path))))
+            return
         if args.version is not None:
             validate_version(args.version)
         if args.command == "import-dir":
             output = sibling("cold_memory_activity").record(
                 db_path, "command line", "import", args.source, args.version,
-                lambda: import_collection(db_path, args.source, args.version, folder_files(args.path),
+                lambda: import_collection(db_path, args.source, args.version, folder_files(args.path, args.include),
                                           lambda: str(args.path.absolute())))
         elif args.command == "remove":
             output = sibling("cold_memory_activity").record(

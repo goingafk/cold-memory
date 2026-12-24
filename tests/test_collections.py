@@ -1,12 +1,15 @@
+from contextlib import closing
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "cold_memory.py"
@@ -94,6 +97,15 @@ class ImportDirTest(Base):
         self.import_docs()
         self.assertEqual(self.recall("1", "needle")[0]["line"], 80001)
 
+    def test_other_text_file_types_can_be_included(self):
+        self.write("Actor.h", "/** Event when play begins. */\nvirtual void BeginPlay();\n")
+        self.write("a.md", "amber\n")
+        self.assertEqual(self.import_docs()["added"], 1)
+        self.cli("import-dir", "--source", "kit", "--version", "1", "--include", ".h", self.docs)
+        self.assertEqual(self.recall("1", "BeginPlay")[0]["source"], "kit/Actor.h")
+        self.assertIn("such as .h", self.cli("import-dir", "--source", "kit", "--version", "1", "--include", "*",
+                                             self.docs, ok=False))
+
     def test_html_is_reduced_to_its_readable_text(self):
         self.write("page.html", "<html><head><title>Kit</title><style>p{color:amber}</style></head><body>"
                    "<nav>menu amber</nav><h1>Actors</h1><p>Spawn &amp; <b>destroy</b> actors</p>"
@@ -144,6 +156,49 @@ class SearchTest(Base):
         self.assertFalse((self.root / "x").exists())
 
 
+class PackTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.write("a.md", "Start\nThe amber switch\n")
+        self.import_docs("1")
+        self.pack = self.root / "pack.sqlite3"
+        self.cli("export", "--source", "kit", self.pack)
+        self.other = self.root / "other"
+        self.other.mkdir()
+        self.env["COLD_MEMORY_DATA_DIR"] = str(self.other)
+
+    def change_pack(self, sql, *values):
+        with closing(sqlite3.connect(self.pack)) as db, db:
+            db.execute(sql, values)
+
+    def test_a_pack_replaces_the_same_set_and_leaves_others_alone(self):
+        self.write("b.md", "old blue\n")
+        self.import_docs("1")
+        self.import_docs("2")
+        self.assertEqual(self.cli("import-pack", self.pack)["files"], 1)
+        self.assertEqual(self.recall("1", "blue"), [])
+        self.assertEqual(len(self.recall("2", "blue")), 1)
+        hit, = self.recall("1", "amber")
+        self.assertEqual((hit["source"], hit["line"]), ("kit/a.md", 2))
+        self.assertRegex(hit["revision"], "^[0-9a-f]{64}$")
+
+    def test_damaged_or_foreign_files_change_nothing(self):
+        self.import_docs("1")
+        self.change_pack("UPDATE document SET source = 'elsewhere/a.md'")
+        self.assertIn("nothing to import", self.cli("import-pack", self.pack, ok=False))
+        self.change_pack("UPDATE document SET source = 'kit/a.md', body = ?", zlib.compress(b"x" * (9 << 20)))
+        self.assertIn("kit/a.md", self.cli("import-pack", self.pack, ok=False))
+        self.pack.write_bytes(b"not a database, just some text that is long enough" * 40)
+        self.assertIn("cold-memory:", self.cli("import-pack", self.pack, ok=False))
+        self.assertEqual(len(self.recall("1", "amber")), 1)
+
+    def test_a_pack_cannot_point_refreshes_somewhere_unsafe(self):
+        self.change_pack("UPDATE collection SET repo = 'http://10.0.0.1/x', refresh_days = 1")
+        self.cli("import-pack", self.pack)
+        stored, = cold_memory.list_collections(self.other / "catalog.sqlite3")
+        self.assertEqual((stored["repo"], stored["refresh_days"]), (None, 0))
+
+
 class FetchTest(Base):
     def archive(self, files, commit="c" * 40):
         out = io.BytesIO()
@@ -182,7 +237,7 @@ class FetchTest(Base):
         import cold_memory_fetch as fetch
         self.assertEqual(fetch.resolve("python", "3.12")[:2], ("python/cpython", "3.12"))
         self.assertEqual(fetch.resolve("flutter", "latest")[1], "main")
-        with self.assertRaisesRegex(ValueError, "engine install"):
+        with self.assertRaisesRegex(ValueError, "linked to Epic"):
             fetch.resolve("unreal", "5.6")
         with self.assertRaisesRegex(ValueError, "repo"):
             fetch.resolve("mystery", "latest")
@@ -243,4 +298,4 @@ class McpTest(Base):
     def test_add_docs_reports_a_refused_download(self):
         result = self.call("add_docs", docs="unreal", version="5.6")
         self.assertTrue(result["isError"])
-        self.assertIn("engine install", result["content"][0]["text"])
+        self.assertIn("linked to Epic", result["content"][0]["text"])
