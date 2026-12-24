@@ -197,6 +197,22 @@ class SectionTest(Base):
             self.assertEqual(self.find("saving answers")["matches"][0]["title"], "Saving results")
         self.assertEqual(self.find("saving answers")["matches"], [])
 
+    def test_a_heading_with_nothing_under_it_is_never_the_answer(self):
+        self.write("a.md", "# Kit\n\nIntro.\n\n## Amber\n\n### Early\n\nThe amber lamp was lit in May.\n\n## Amber lamp\n")
+        self.write("b.rst", "Kit\n===\n\nCyan\n----\n\nFirst\n~~~~~\n\nThe cyan lamp was lit in June.\n")
+        self.import_docs()
+        for query, answer in (("amber", "in May"), ("when was the amber lamp", "in May"), ("when was cyan", "in June")):
+            with self.subTest(query=query):
+                self.assertIn(answer, self.find(query)["matches"][0]["section"])
+        self.write("a.md", "# Kit\n\nPlain.\n")
+        self.import_docs()
+        self.assertNotIn("kit/a.md", [match["source"] for match in self.find("amber")["matches"]])
+
+    def test_a_declaration_with_nothing_under_it_keeps_its_own_section(self):
+        self.write("api.rst", ".. function:: amber(x)\n\n.. function:: cyan(y)\n")
+        self.import_docs()
+        self.assertEqual(self.find("amber")["matches"][0]["title"], "amber(x)")
+
     def test_a_heading_equal_to_the_file_name_keeps_its_own_title(self):
         self.write("notes.md", "# Overview\n\nFirst.\n\n## notes.md\n\nMagenta here.\n")
         self.import_docs()

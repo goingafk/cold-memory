@@ -129,6 +129,17 @@ class PopularTest(Base):
             text = cold_memory.read_lines(self.db, "popular/Famous Person.md", "latest", 1, 20)["lines"]
             self.assertIn("A crimson newcomer.", [line["text"] for line in text])
 
+    def test_a_topic_comes_with_the_opening_of_its_page(self):
+        import cold_memory_mcp as mcp
+        self.wiki.pages[112] = ("Violet Star", 1, "Violet Star (1950 - 2026) was a singer.\n\n== Career ==\nViolet Star sang on stage.")
+        self.wiki.views["Violet_Star"] = 500
+        self.update()
+        match = mcp.find(self.db, "violet star sang on stage", "popular", None, 1)["matches"][0]
+        self.assertNotIn("1950", match["section"])
+        self.assertEqual(match["opening"], "Violet Star (1950 - 2026) was a singer.")
+        first = mcp.find(self.db, "violet star 1950 singer", "popular", None, 1)["matches"][0]
+        self.assertNotIn("opening", first)  # already in the section
+
     def test_two_chosen_topics_never_share_one_file(self):
         self.wiki.pages[110], self.wiki.pages[111] = ("Fire/Water", 1, "Slash topic."), ("Fire-Water", 1, "Dash topic.")
         self.wiki.views.update({"Fire/Water": 400, "Fire-Water": 300})

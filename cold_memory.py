@@ -46,6 +46,7 @@ SCHEMA = (
 )
 SECTIONS = "CREATE VIRTUAL TABLE section USING fts5(page, title, text, content='', tokenize='porter unicode61')"
 MAX_SECTION_LINES = 80
+MAX_OPENING = 1000
 MARKED_HEADING = re.compile(r"(?:#{1,6}|={1,6})\s+(\S.*)")
 UNDERLINE = re.compile(r"([=\-~^\"*#+`:.'])\1{2,}\s*")
 FENCE = re.compile(r"\s*(```|~~~)")
@@ -108,6 +109,7 @@ def split_sections(source, body):
     name = source.split("/", 1)[-1]
     lines, found, page = body.split("\n"), [], None
     start, title, fenced = 1, None, False
+    after = 0  # the line below the latest heading, while nothing but headings has been seen in this section
 
     def close(end):
         first, last = start, end
@@ -118,25 +120,35 @@ def split_sections(source, body):
         if first <= last:
             found.append((first, title, "\n".join(lines[first - 1:last])))
 
+    def bare(end):
+        return after and not any(line.strip() for line in lines[after - 1:end])
+
     for number, line in enumerate(lines, 1):
-        heading, begins = None, number
+        heading, begins, declares = None, number, False
         if FENCE.match(line):
             fenced = not fenced
         elif not fenced:
             above = lines[number - 2].strip() if number > 1 else ""
-            if match := MARKED_HEADING.fullmatch(line) or DIRECTIVE.fullmatch(line):
+            if match := MARKED_HEADING.fullmatch(line):
                 heading = match[1]
+            elif match := DIRECTIVE.fullmatch(line):
+                heading, declares = match[1], True
             elif number < 8 and (match := FRONT_TITLE.fullmatch(line)):
                 heading = match[1].strip(" '\"")
             elif UNDERLINE.fullmatch(line) and above and not UNDERLINE.fullmatch(above) \
                     and len(line.strip()) >= len(above) * 0.8:
                 heading, begins = above, number - 1
         if heading or number - start >= MAX_SECTION_LINES:
-            close(begins - 1)
-            start = begins
+            # A heading directly above another one says nothing alone, so it opens the next one's section.
+            if not (heading and number - start < MAX_SECTION_LINES and bare(begins - 1)):
+                close(begins - 1)
+                start = begins
+            after = number + 1 if heading and not declares else 0
             if heading:
                 title = heading.strip()[:300]
                 page = page or title
+    if found and bare(len(lines)):  # headings at the very end belong to the section before them
+        start, title, _ = found.pop()
     close(len(lines))
     found = [(first, title or page or name, text) for first, title, text in found]
     return f"{page or ''} {re.sub(r'[/_.-]+', ' ', name)}".strip(), found
@@ -690,8 +702,14 @@ def with_section(db, match, line=None, start=None, words=()):
         # A word's first letters stand in for its other endings.
         stems = {word.lower()[:max(4, len(word) - 3)] for word in words}
         line = first + max(range(len(lines)), key=lambda at: sum(stem in lines[at].lower() for stem in stems))
-    return {**match, "line": line, "text": body.split("\n")[line - 1], "title": title,
-            "start": first, "end": first + len(lines) - 1, "section": text}
+    found = {**match, "line": line, "text": body.split("\n")[line - 1], "title": title,
+             "start": first, "end": first + len(lines) - 1, "section": text}
+    if match["source"].startswith("popular/"):
+        # An encyclopedia states the main facts first: dates, winners, who someone was.
+        opening = body.split("\n\n", 2)[-1].split("\n## ", 1)[0].strip()[:MAX_OPENING]
+        if opening and opening not in text:
+            found["opening"] = opening
+    return found
 
 
 def search(db_path, query, *, collection=None, version=None, limit=5):

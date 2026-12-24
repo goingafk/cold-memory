@@ -33,7 +33,8 @@ def text(description):
 TOOLS = [
     {"name": "search_docs",
      "description": "Search stored documentation offline with a short question, distinctive words or an API name. "
-                    "Returns the best section of each page with its line numbers. Status partial means only some "
+                    "Returns the best section of each page with its line numbers, and for popular topics "
+                    "also how the page opens. Status partial means only some "
                     "words matched, so check that it fits. Use read_docs when a section is truncated.",
      "inputSchema": {"type": "object", "required": ["query"], "properties": {
          "query": text("a short question, distinctive words or an API name"),
